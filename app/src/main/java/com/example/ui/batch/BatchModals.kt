@@ -1,0 +1,215 @@
+package com.example.ui.batch
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.data.CopyField
+import com.example.data.CopySettingsMask
+import com.example.data.ExportConfig
+import com.example.data.ExportFormat
+import com.example.data.RawDecodeMode
+import com.example.data.ResizePreset
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberPrimary
+import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.ZincSurface
+
+@Composable
+fun CopySettingsModal(
+    initialMask: CopySettingsMask,
+    onDismiss: () -> Unit,
+    onConfirmCopy: (CopySettingsMask) -> Unit,
+) {
+    var selected by remember { mutableStateOf(initialMask.fields) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ZincSurface,
+        title = { Text("Selective Copy Settings", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "Persisted automatically in DataStore. Masks deep-clone safely.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                // Quick presets: All, Look, Tone, WB only, None
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val presets = listOf(
+                        "All" to CopySettingsMask.PRESET_ALL,
+                        "Look" to CopySettingsMask.PRESET_LOOK,
+                        "Tone" to CopySettingsMask.PRESET_TONE,
+                        "WB only" to CopySettingsMask.PRESET_WB_ONLY,
+                        "None" to CopySettingsMask.PRESET_NONE,
+                    )
+                    items(presets) { (label, fields) ->
+                        OutlinedButton(
+                            onClick = { selected = fields },
+                            modifier = Modifier.height(40.dp),
+                        ) {
+                            Text(label, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                CopyField.entries.forEach { field ->
+                    val checked = field in selected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                selected = if (checked) selected - field else selected + field
+                            }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { c ->
+                                selected = if (c) selected + field else selected - field
+                            },
+                            colors = CheckboxDefaults.colors(checkedColor = AmberPrimary, checkmarkColor = ObsidianBlack),
+                        )
+                        Text(field.label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmCopy(CopySettingsMask(selected)) },
+                colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
+                modifier = Modifier.testTag("confirm_copy_settings_button"),
+            ) {
+                Text("Copy (${selected.size})")
+            }
+        },
+    )
+}
+
+@Composable
+fun BatchExportModal(
+    initialConfig: ExportConfig,
+    photoCount: Int,
+    onDismiss: () -> Unit,
+    onStartExport: (ExportConfig) -> Unit,
+) {
+    var config by remember { mutableStateOf(initialConfig) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ZincSurface,
+        title = { Text("Batch Export ($photoCount photo(s))", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Streams directly to DCIM/FilmSim via Background Foreground Service + WakeLock.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text("Format", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ExportFormat.entries.forEach { fmt ->
+                        FilterChip(
+                            selected = config.format == fmt,
+                            onClick = { config = config.copy(format = fmt) },
+                            label = { Text(fmt.label, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AmberContainer,
+                                selectedLabelColor = AmberPrimary,
+                            ),
+                        )
+                    }
+                }
+                Text("Quality: ${config.quality}%", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.quality.toFloat(),
+                    onValueChange = { config = config.copy(quality = it.toInt()) },
+                    valueRange = 60f..100f,
+                    colors = SliderDefaults.colors(thumbColor = AmberPrimary, activeTrackColor = AmberPrimary),
+                )
+                Text("Resize Max Edge", style = MaterialTheme.typography.titleSmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ResizePreset.entries) { preset ->
+                        FilterChip(
+                            selected = config.resizePreset == preset,
+                            onClick = { config = config.copy(resizePreset = preset) },
+                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Text("RAW Decode Mode", style = MaterialTheme.typography.titleSmall)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    RawDecodeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = config.rawDecodeMode == mode,
+                            onClick = { config = config.copy(rawDecodeMode = mode) },
+                            label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Text("Native Threads: ${config.threadCount}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.threadCount.toFloat(),
+                    onValueChange = { config = config.copy(threadCount = it.toInt()) },
+                    valueRange = 1f..8f,
+                    steps = 6,
+                    colors = SliderDefaults.colors(thumbColor = AmberPrimary, activeTrackColor = AmberPrimary),
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onStartExport(config) },
+                colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
+                modifier = Modifier.testTag("start_batch_export_button"),
+            ) {
+                Text("Start Export")
+            }
+        },
+    )
+}

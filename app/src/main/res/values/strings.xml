@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">FilmSim Pocket</string>
+    <string name="nav_editor">Darkroom</string>
+    <string name="nav_camera">Camera</string>
+    <string name="nav_sony">Sony Sync</string>
+    <string name="nav_batch">Batch</string>
+    <string name="channel_export_name">Batch Export</string>
+    <string name="channel_export_desc">Background RAW decoding and full-resolution photo exports</string>
+    <string name="channel_sony_name">Sony Sync</string>
+    <string name="channel_sony_desc">Wi-Fi, USB/MTP, and folder imports from Sony cameras</string>
+    <string name="action_cancel">Cancel</string>
+</resources>

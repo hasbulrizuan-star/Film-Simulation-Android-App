@@ -1,0 +1,6 @@
+{
+  "name": "FilmSim Pocket",
+  "description": "Offline native Android darkroom: pro Camera2 manual viewfinder, Sony a6400 Wi-Fi/USB importer, 16-bit linear-light film simulation editor with PureRAW denoise/detail, face-aware Auto Edit, masking, and batch export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

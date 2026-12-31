@@ -1,0 +1,423 @@
+package com.example.ui.editor
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.WbAuto
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.EditParams
+import com.example.data.LocalMask
+import com.example.data.MaskType
+import com.example.ui.EditorTab
+import com.example.ui.EditorUiState
+import com.example.ui.components.LiveRgbHistogram
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberOnContainer
+import com.example.ui.theme.AmberPrimary
+import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.ZincBorder
+import com.example.ui.theme.ZincSurface
+import com.example.ui.theme.ZincSurfaceElevated
+
+@Composable
+fun EditorScreen(
+    state: EditorUiState,
+    onSelectPhoto: (String) -> Unit,
+    onSelectTab: (EditorTab) -> Unit,
+    onUpdateParams: (Boolean, (EditParams) -> EditParams) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onReset: () -> Unit,
+    onAutoEdit: () -> Unit,
+    onAutoWb: () -> Unit,
+    onOpenCopyModal: () -> Unit,
+    onPaste: () -> Unit,
+    onOpenExportModal: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onPickLut: () -> Unit,
+    onShowBefore: (Boolean) -> Unit,
+    onAddMask: (MaskType) -> Unit,
+    onSelectMask: (String?) -> Unit,
+    onToggleMaskOverlay: () -> Unit,
+    onUpdateMask: (String, (LocalMask) -> LocalMask) -> Unit,
+    onDeleteMask: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val active = state.activePhoto
+    val displayBitmap = if (state.showBefore) state.originalBitmap else state.renderedBitmap ?: state.originalBitmap
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(ObsidianBlack),
+    ) {
+        // Top Darkroom Action Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ZincSurface)
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
+                Text(
+                    text = active?.displayName ?: "FilmSim Pocket",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append(active?.rawFormat ?: "LINEAR")
+                        if (active != null) append(" • ISO ${active.iso} • ${active.shutterSpeed}")
+                        if (state.renderTimeMs > 0) append(" • ${state.renderTimeMs}ms")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberPrimary,
+                    maxLines = 1,
+                )
+            }
+            IconButton(
+                onClick = onPickPhoto,
+                modifier = Modifier.testTag("editor_import_photo_button"),
+            ) {
+                Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Import Photo", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            IconButton(
+                onClick = onUndo,
+                enabled = (active?.undoStack?.isNotEmpty() == true),
+                modifier = Modifier.testTag("editor_undo_button"),
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Undo,
+                    contentDescription = "Undo",
+                    tint = if (active?.undoStack?.isNotEmpty() == true) MaterialTheme.colorScheme.onSurface else ZincBorder,
+                )
+            }
+            IconButton(
+                onClick = onRedo,
+                enabled = (active?.redoStack?.isNotEmpty() == true),
+                modifier = Modifier.testTag("editor_redo_button"),
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Redo,
+                    contentDescription = "Redo",
+                    tint = if (active?.redoStack?.isNotEmpty() == true) MaterialTheme.colorScheme.onSurface else ZincBorder,
+                )
+            }
+            IconButton(
+                onClick = onOpenExportModal,
+                modifier = Modifier.testTag("editor_export_button"),
+            ) {
+                Icon(Icons.Default.FileDownload, contentDescription = "Export Photo", tint = AmberPrimary)
+            }
+        }
+
+        // Main Linear-Light Preview Canvas (press & hold for Before/After)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1.0f)
+                .background(ObsidianBlack)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onPress = {
+                            onShowBefore(true)
+                            tryAwaitRelease()
+                            onShowBefore(false)
+                        },
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (displayBitmap != null) {
+                Image(
+                    bitmap = displayBitmap.asImageBitmap(),
+                    contentDescription = active?.displayName ?: "Edited photo preview",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(6.dp),
+                )
+            } else {
+                CircularProgressIndicator(color = AmberPrimary, modifier = Modifier.size(32.dp))
+            }
+
+            // Live RGB + Luma Histogram overlay
+            LiveRgbHistogram(
+                data = state.histogram,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .width(108.dp)
+                    .height(52.dp),
+            )
+
+            // Before / After or Film Sim Badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (state.showBefore) AmberPrimary else Color(0xB309090B))
+                    .border(1.dp, if (state.showBefore) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = if (state.showBefore) "BEFORE (RAW)" else (active?.editParams?.filmSim?.shortName ?: "STD"),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (state.showBefore) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            // Auto Edit / Auto WB diagnosis pill
+            val diag = active?.autoDiagnosis ?: active?.autoWbDiagnosis
+            if (diag != null && !state.showBefore) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xD9111114))
+                        .border(1.dp, AmberPrimary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = diag,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AmberOnContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Quick Action Row: Auto Edit | Auto WB | Copy | Paste | Reset
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ZincSurface)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(
+                onClick = onAutoEdit,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = AmberContainer,
+                    contentColor = AmberOnContainer,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(40.dp).weight(1f).testTag("auto_edit_button"),
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Auto", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+            FilledTonalButton(
+                onClick = onAutoWb,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = ZincSurfaceElevated,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(40.dp).weight(1f).testTag("auto_wb_button"),
+            ) {
+                Icon(Icons.Default.WbAuto, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Auto WB", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+            IconButton(
+                onClick = onOpenCopyModal,
+                modifier = Modifier.testTag("editor_copy_button"),
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Selective Copy Settings", modifier = Modifier.size(18.dp))
+            }
+            IconButton(
+                onClick = onPaste,
+                enabled = state.copiedParams != null,
+                modifier = Modifier.testTag("editor_paste_button"),
+            ) {
+                Icon(
+                    Icons.Default.ContentPaste,
+                    contentDescription = "Paste Settings",
+                    modifier = Modifier.size(18.dp),
+                    tint = if (state.copiedParams != null) AmberPrimary else ZincBorder,
+                )
+            }
+            IconButton(
+                onClick = onReset,
+                modifier = Modifier.testTag("editor_reset_button"),
+            ) {
+                Icon(Icons.Default.RestartAlt, contentDescription = "Reset Edits", modifier = Modifier.size(19.dp))
+            }
+        }
+
+        // Compact Filmstrip Thumbnail Selector
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ZincSurface)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(state.photos, key = { it.id }) { photo ->
+                val isSelected = photo.id == state.activePhotoId
+                val model: Any? = photo.drawableResId ?: photo.sourceUri
+                val previewPainter = if (LocalInspectionMode.current && photo.drawableResId != null) {
+                    painterResource(photo.drawableResId)
+                } else null
+                Box(
+                    modifier = Modifier
+                        .size(width = 58.dp, height = 48.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .border(
+                            width = if (isSelected) 2.dp else 1.dp,
+                            color = if (isSelected) AmberPrimary else ZincBorder,
+                            shape = RoundedCornerShape(6.dp),
+                        )
+                        .clickable { onSelectPhoto(photo.id) }
+                        .testTag("filmstrip_${photo.id}"),
+                ) {
+                    AsyncImage(
+                        model = model,
+                        contentDescription = photo.displayName,
+                        placeholder = previewPainter,
+                        error = previewPainter,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (photo.isRaw) {
+                        Text(
+                            text = "RAW",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberPrimary,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .background(Color(0xB309090B))
+                                .padding(horizontal = 3.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = ZincBorder)
+
+        // Editor Tab Strip (Film, Light, Color, PureRAW, Effects, Masks, Optics, Crop)
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ZincSurface)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(EditorTab.entries) { tab ->
+                val selected = tab == state.activeTab
+                Surface(
+                    onClick = { onSelectTab(tab) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (selected) AmberContainer else Color.Transparent,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("tab_${tab.name.lowercase()}"),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) AmberPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Scrollable Adjustment Drawer
+        val params = active?.editParams ?: EditParams()
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(226.dp)
+                .background(ZincSurface)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            when (state.activeTab) {
+                EditorTab.FILM -> FilmSimPanel(params, onUpdateParams, onPickLut)
+                EditorTab.LIGHT -> LightTonePanel(params, onUpdateParams)
+                EditorTab.COLOR -> ColorAndHslPanel(params, onUpdateParams, onAutoWb, active?.autoWbDiagnosis)
+                EditorTab.DETAIL -> PureRawDetailPanel(params, state.usedNativeEngine, onUpdateParams)
+                EditorTab.EFFECTS -> EffectsPanel(params, onUpdateParams)
+                EditorTab.MASKS -> MaskPanel(
+                    masks = params.masks,
+                    selectedMaskId = state.selectedMaskId,
+                    showOverlay = state.showMaskOverlay,
+                    onAddMask = onAddMask,
+                    onSelectMask = onSelectMask,
+                    onToggleOverlay = onToggleMaskOverlay,
+                    onUpdateMask = onUpdateMask,
+                    onDeleteMask = onDeleteMask,
+                )
+                EditorTab.OPTICS -> OpticsPanel(params, onUpdateParams)
+                EditorTab.CROP -> CropPanel(params, onUpdateParams)
+            }
+        }
+    }
+}

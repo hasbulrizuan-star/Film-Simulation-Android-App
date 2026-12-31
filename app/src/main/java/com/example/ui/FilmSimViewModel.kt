@@ -1,0 +1,729 @@
+package com.example.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.FilmSimApp
+import com.example.R
+import com.example.camera.CameraManualSettings
+import com.example.data.CopyField
+import com.example.data.CopySettingsMask
+import com.example.data.EditParams
+import com.example.data.EditParamsSerializer
+import com.example.data.ExportConfig
+import com.example.data.FilmSimProfile
+import com.example.data.LocalMask
+import com.example.data.MaskType
+import com.example.data.PhotoItem
+import com.example.data.SavedRecipeEntity
+import com.example.data.SelectiveCopyPaste
+import com.example.editor.auto.AutoEditEngine
+import com.example.editor.auto.AutoWbEngine
+import com.example.editor.pipeline.FilmSimLibrary
+import com.example.editor.pipeline.LinearEditProcessor
+import com.example.export.BatchExportService
+import com.example.export.BatchExportWorker
+import com.example.sony.DetectedUsbCamera
+import com.example.sony.ImportedFolderFile
+import com.example.sony.SonyImportService
+import com.example.sony.SonyMtpImporter
+import com.example.sony.SonyRemoteMediaItem
+import com.example.sony.SonySsdpClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class EditorTab(val label: String) {
+    FILM("Film"),
+    LIGHT("Light"),
+    COLOR("Color"),
+    DETAIL("PureRAW"),
+    EFFECTS("Effects"),
+    MASKS("Masks"),
+    OPTICS("Optics"),
+    CROP("Crop"),
+}
+
+data class EditorUiState(
+    val photos: List<PhotoItem> = emptyList(),
+    val activePhotoId: String = "",
+    val selectedBatchIds: Set<String> = emptySet(),
+    val activeTab: EditorTab = EditorTab.FILM,
+    val renderedBitmap: Bitmap? = null,
+    val originalBitmap: Bitmap? = null,
+    val histogram: LinearEditProcessor.HistogramData = LinearEditProcessor.HistogramData(),
+    val renderTimeMs: Long = 0L,
+    val usedNativeEngine: Boolean = false,
+    val isRendering: Boolean = false,
+    val showBefore: Boolean = false,
+    val selectedMaskId: String? = null,
+    val showMaskOverlay: Boolean = false,
+    val copiedParams: EditParams? = null,
+    val statusToast: String? = null,
+    val isBatchBusy: Boolean = false,
+    val cameraSettings: CameraManualSettings = CameraManualSettings(),
+    val sonyStatus: String = "Ready — connect to Sony a6400 hotspot or USB",
+    val sonySearching: Boolean = false,
+    val sonyRemoteItems: List<SonyRemoteMediaItem> = emptyList(),
+    val usbCameras: List<DetectedUsbCamera> = emptyList(),
+    val safFiles: List<ImportedFolderFile> = emptyList(),
+    val customLut: FilmSimLibrary.CubeLut3D? = null,
+) {
+    val activePhoto: PhotoItem?
+        get() = photos.find { it.id == activePhotoId } ?: photos.firstOrNull()
+}
+
+class FilmSimViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as FilmSimApp
+    private val repository = app.repository
+    private val settingsStore = app.settingsStore
+    private val sonySsdpClient = SonySsdpClient(application)
+    private val sonyMtpImporter = SonyMtpImporter(application)
+
+    private val _uiState = MutableStateFlow(EditorUiState())
+    val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    val copyMask: StateFlow<CopySettingsMask> = settingsStore.copySettingsMask
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CopySettingsMask())
+
+    val exportConfig: StateFlow<ExportConfig> = settingsStore.exportConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ExportConfig())
+
+    val savedRecipes: StateFlow<List<SavedRecipeEntity>> = repository.recipes
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val exportProgress = BatchExportService.progress
+    val sonyProgress = SonyImportService.progress
+
+    private val decodedCache = HashMap<String, Bitmap>()
+    private var renderJob: Job? = null
+
+    init {
+        val samplePhotos = buildInitialSamples()
+        _uiState.update {
+            it.copy(
+                photos = samplePhotos,
+                activePhotoId = samplePhotos.first().id,
+            )
+        }
+        selectPhoto(samplePhotos.first().id)
+        refreshUsbCameras()
+    }
+
+    private fun buildInitialSamples(): List<PhotoItem> = listOf(
+        PhotoItem(
+            id = "sample_portrait",
+            displayName = "DSC04128.ARW",
+            drawableResId = R.drawable.img_sample_portrait_1798683829959,
+            isRaw = true,
+            rawFormat = "ARW 14-bit",
+            cameraModel = "Sony ILCE-6400",
+            iso = 400,
+            shutterSpeed = "1/500s",
+            aperture = "f/1.8",
+            focalLength = "35mm",
+            widthPx = 6000,
+            heightPx = 4000,
+            statusBadge = "RAW",
+            editParams = EditParams(
+                filmSim = FilmSimProfile.PORTRA_400,
+                filmSimStrength = 75f,
+            ),
+        ),
+        PhotoItem(
+            id = "sample_landscape",
+            displayName = "DSC04139.ARW",
+            drawableResId = R.drawable.img_sample_landscape_1798683830834,
+            isRaw = true,
+            rawFormat = "ARW 14-bit",
+            cameraModel = "Sony ILCE-6400",
+            iso = 100,
+            shutterSpeed = "1/320s",
+            aperture = "f/8.0",
+            focalLength = "18mm",
+            widthPx = 6000,
+            heightPx = 4000,
+            statusBadge = "RAW",
+            editParams = EditParams(
+                filmSim = FilmSimProfile.CLASSIC_CHROME,
+                filmSimStrength = 60f,
+            ),
+        ),
+        PhotoItem(
+            id = "sample_night",
+            displayName = "DSC04162.ARW",
+            drawableResId = R.drawable.img_sample_night_1798683831279,
+            isRaw = true,
+            rawFormat = "ARW 14-bit",
+            cameraModel = "Sony ILCE-6400",
+            iso = 3200,
+            shutterSpeed = "1/60s",
+            aperture = "f/1.8",
+            focalLength = "35mm",
+            widthPx = 6000,
+            heightPx = 4000,
+            statusBadge = "HIGH ISO",
+            editParams = EditParams(
+                filmSim = FilmSimProfile.CINESTILL_800T,
+                filmSimStrength = 80f,
+                halation = 38f,
+                pureDenoise = 35f,
+                pureDetail = 22f,
+            ),
+        ),
+        PhotoItem(
+            id = "sample_architecture",
+            displayName = "DSC04185.DNG",
+            drawableResId = R.drawable.img_sample_architecture_1798683831778,
+            isRaw = true,
+            rawFormat = "DNG 12-bit",
+            cameraModel = "FilmSim Cam2",
+            iso = 125,
+            shutterSpeed = "1/1000s",
+            aperture = "f/2.2",
+            focalLength = "24mm",
+            widthPx = 4032,
+            heightPx = 3024,
+            statusBadge = "DNG",
+            editParams = EditParams(
+                filmSim = FilmSimProfile.ACROS_100_II,
+                filmSimStrength = 100f,
+                blackAndWhite = true,
+            ),
+        ),
+    )
+
+    fun selectPhoto(photoId: String) {
+        _uiState.update {
+            it.copy(
+                activePhotoId = photoId,
+                selectedMaskId = it.photos.find { p -> p.id == photoId }?.editParams?.masks?.firstOrNull()?.id,
+                showMaskOverlay = false,
+            )
+        }
+        val photo = _uiState.value.photos.find { it.id == photoId } ?: return
+        viewModelScope.launch {
+            val bmp = loadPreviewBitmap(photo)
+            if (bmp != null) {
+                _uiState.update { it.copy(originalBitmap = bmp) }
+                triggerRender(photo.editParams, debounceMs = 0L)
+            }
+        }
+    }
+
+    fun selectTab(tab: EditorTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun setShowBefore(show: Boolean) {
+        _uiState.update { it.copy(showBefore = show) }
+    }
+
+    fun clearToast() {
+        _uiState.update { it.copy(statusToast = null) }
+    }
+
+    fun showToast(msg: String) {
+        _uiState.update { it.copy(statusToast = msg) }
+    }
+
+    fun updateActiveParams(
+        pushUndo: Boolean = false,
+        transform: (EditParams) -> EditParams,
+    ) {
+        var updatedPhoto: PhotoItem? = null
+        _uiState.update { state ->
+            val photos = state.photos.map { item ->
+                if (item.id == state.activePhotoId) {
+                    val newParams = transform(item.editParams)
+                    val undo = if (pushUndo) {
+                        (item.undoStack + item.editParams.deepCopy()).takeLast(30)
+                    } else item.undoStack
+                    val redo = if (pushUndo) emptyList() else item.redoStack
+                    item.copy(
+                        editParams = newParams,
+                        undoStack = undo,
+                        redoStack = redo,
+                        statusBadge = "EDITED",
+                    ).also { updatedPhoto = it }
+                } else item
+            }
+            state.copy(photos = photos)
+        }
+        updatedPhoto?.let { photo ->
+            triggerRender(photo.editParams, debounceMs = 38L)
+            persistEdit(photo)
+        }
+    }
+
+    fun undo() {
+        var changed: PhotoItem? = null
+        _uiState.update { state ->
+            val photos = state.photos.map { item ->
+                if (item.id == state.activePhotoId && item.undoStack.isNotEmpty()) {
+                    val prev = item.undoStack.last()
+                    item.copy(
+                        editParams = prev,
+                        undoStack = item.undoStack.dropLast(1),
+                        redoStack = (item.redoStack + item.editParams.deepCopy()).takeLast(30),
+                    ).also { changed = it }
+                } else item
+            }
+            state.copy(photos = photos)
+        }
+        changed?.let {
+            triggerRender(it.editParams, debounceMs = 0L)
+            showToast("Undo")
+        }
+    }
+
+    fun redo() {
+        var changed: PhotoItem? = null
+        _uiState.update { state ->
+            val photos = state.photos.map { item ->
+                if (item.id == state.activePhotoId && item.redoStack.isNotEmpty()) {
+                    val next = item.redoStack.last()
+                    item.copy(
+                        editParams = next,
+                        redoStack = item.redoStack.dropLast(1),
+                        undoStack = (item.undoStack + item.editParams.deepCopy()).takeLast(30),
+                    ).also { changed = it }
+                } else item
+            }
+            state.copy(photos = photos)
+        }
+        changed?.let {
+            triggerRender(it.editParams, debounceMs = 0L)
+            showToast("Redo")
+        }
+    }
+
+    fun resetActiveEdits() {
+        updateActiveParams(pushUndo = true) { EditParams() }
+        showToast("Reset to linear neutral")
+    }
+
+    fun runAutoEditOnActive() {
+        val photo = _uiState.value.activePhoto ?: return
+        viewModelScope.launch {
+            val bmp = loadPreviewBitmap(photo) ?: return@launch
+            val result = withContext(Dispatchers.Default) { AutoEditEngine.analyzeBitmap(bmp) }
+            updateActiveParams(pushUndo = true) { result.applyTo(it) }
+            _uiState.update { state ->
+                state.copy(
+                    photos = state.photos.map { p ->
+                        if (p.id == photo.id) p.copy(autoDiagnosis = result.diagnosis, statusBadge = "AUTO") else p
+                    },
+                    statusToast = result.diagnosis,
+                )
+            }
+        }
+    }
+
+    fun runAutoWbOnActive() {
+        val photo = _uiState.value.activePhoto ?: return
+        viewModelScope.launch {
+            val bmp = loadPreviewBitmap(photo) ?: return@launch
+            val result = withContext(Dispatchers.Default) { AutoWbEngine.analyzeBitmap(bmp) }
+            updateActiveParams(pushUndo = true) { result.applyTo(it) }
+            _uiState.update { state ->
+                state.copy(
+                    photos = state.photos.map { p ->
+                        if (p.id == photo.id) p.copy(autoWbDiagnosis = result.diagnosis) else p
+                    },
+                    statusToast = result.diagnosis,
+                )
+            }
+        }
+    }
+
+    fun runBatchAutoAll(onlySelected: Boolean = false) {
+        val targets = targetBatchPhotos(onlySelected)
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBatchBusy = true) }
+            val updatedMap = HashMap<String, Pair<EditParams, String>>()
+            withContext(Dispatchers.Default) {
+                for (p in targets) {
+                    val bmp = loadPreviewBitmap(p) ?: continue
+                    val res = AutoEditEngine.analyzeBitmap(bmp)
+                    updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isBatchBusy = false,
+                    photos = state.photos.map { p ->
+                        val pair = updatedMap[p.id]
+                        if (pair != null) p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = pair.first,
+                            autoDiagnosis = pair.second,
+                            statusBadge = "AUTO",
+                        ) else p
+                    },
+                    statusToast = "Auto Edit applied to ${updatedMap.size} photo(s)",
+                )
+            }
+            _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+        }
+    }
+
+    fun runBatchAutoWb(onlySelected: Boolean = false) {
+        val targets = targetBatchPhotos(onlySelected)
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBatchBusy = true) }
+            val updatedMap = HashMap<String, Pair<EditParams, String>>()
+            withContext(Dispatchers.Default) {
+                for (p in targets) {
+                    val bmp = loadPreviewBitmap(p) ?: continue
+                    val res = AutoWbEngine.analyzeBitmap(bmp)
+                    updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isBatchBusy = false,
+                    photos = state.photos.map { p ->
+                        val pair = updatedMap[p.id]
+                        if (pair != null) p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = pair.first,
+                            autoWbDiagnosis = pair.second,
+                        ) else p
+                    },
+                    statusToast = "Auto WB balanced ${updatedMap.size} photo(s)",
+                )
+            }
+            _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+        }
+    }
+
+    private fun targetBatchPhotos(onlySelected: Boolean): List<PhotoItem> {
+        val state = _uiState.value
+        return if (onlySelected && state.selectedBatchIds.isNotEmpty()) {
+            state.photos.filter { it.id in state.selectedBatchIds }
+        } else {
+            state.photos
+        }
+    }
+
+    fun toggleBatchSelect(photoId: String) {
+        _uiState.update { state ->
+            val set = state.selectedBatchIds.toMutableSet()
+            if (!set.add(photoId)) set.remove(photoId)
+            state.copy(selectedBatchIds = set)
+        }
+    }
+
+    fun clearBatchSelection() {
+        _uiState.update { it.copy(selectedBatchIds = emptySet()) }
+    }
+
+    fun selectAllBatch() {
+        _uiState.update { it.copy(selectedBatchIds = it.photos.map { p -> p.id }.toSet()) }
+    }
+
+    fun updateCopyMaskFields(fields: Set<CopyField>) {
+        viewModelScope.launch { settingsStore.saveCopySettings(CopySettingsMask(fields)) }
+    }
+
+    fun copyFromActive(mask: CopySettingsMask = copyMask.value) {
+        val src = _uiState.value.activePhoto?.editParams ?: return
+        viewModelScope.launch { settingsStore.saveCopySettings(mask) }
+        _uiState.update {
+            it.copy(
+                copiedParams = src.deepCopy(),
+                statusToast = "Copied ${mask.fields.size} setting group(s)",
+            )
+        }
+    }
+
+    fun pasteToSelectedOrActive(mask: CopySettingsMask = copyMask.value) {
+        val src = _uiState.value.copiedParams ?: run {
+            showToast("Copy settings from a photo first")
+            return
+        }
+        val state = _uiState.value
+        val targets = if (state.selectedBatchIds.isNotEmpty()) state.selectedBatchIds else setOf(state.activePhotoId)
+        _uiState.update { st ->
+            st.copy(
+                photos = st.photos.map { p ->
+                    if (p.id in targets) {
+                        p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = SelectiveCopyPaste.apply(src, p.editParams, mask),
+                            statusBadge = "PASTED",
+                        )
+                    } else p
+                },
+                statusToast = "Pasted ${mask.fields.size} group(s) to ${targets.size} photo(s)",
+            )
+        }
+        _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+    }
+
+    fun saveCurrentAsRecipe(name: String) {
+        val active = _uiState.value.activePhoto ?: return
+        val clean = name.trim().ifBlank { "${active.editParams.filmSim.shortName} Recipe" }
+        viewModelScope.launch {
+            repository.saveRecipe(
+                SavedRecipeEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = clean,
+                    category = active.editParams.filmSim.badge,
+                    filmSimName = active.editParams.filmSim.displayName,
+                    paramsJson = EditParamsSerializer.toJson(active.editParams),
+                ),
+            )
+            showToast("Saved recipe \"$clean\"")
+        }
+    }
+
+    fun applyRecipe(recipe: SavedRecipeEntity) {
+        val decoded = EditParamsSerializer.fromJson(recipe.paramsJson) ?: return
+        updateActiveParams(pushUndo = true) { decoded.deepCopy() }
+        showToast("Applied recipe \"${recipe.name}\"")
+    }
+
+    fun deleteRecipe(id: String) {
+        viewModelScope.launch { repository.deleteRecipe(id) }
+    }
+
+    // Local Masks (up to 8)
+    fun addLocalMask(type: MaskType) {
+        val active = _uiState.value.activePhoto ?: return
+        if (active.editParams.masks.size >= EditParams.MAX_MASKS) {
+            showToast("Maximum of ${EditParams.MAX_MASKS} local masks reached")
+            return
+        }
+        val newMask = LocalMask(
+            name = "${type.label} ${active.editParams.masks.size + 1}",
+            type = type,
+            exposure = if (type == MaskType.SKY) -0.4f else if (type == MaskType.FACE_SKIN) 0.3f else 0f,
+            dehaze = if (type == MaskType.SKY) 25f else 0f,
+        )
+        updateActiveParams(pushUndo = true) { it.copy(masks = it.masks + newMask) }
+        _uiState.update { it.copy(selectedMaskId = newMask.id, showMaskOverlay = true) }
+    }
+
+    fun selectMask(maskId: String?) {
+        _uiState.update { it.copy(selectedMaskId = maskId) }
+        _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+    }
+
+    fun toggleMaskOverlay() {
+        _uiState.update { it.copy(showMaskOverlay = !it.showMaskOverlay) }
+        _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+    }
+
+    fun updateMask(maskId: String, transform: (LocalMask) -> LocalMask) {
+        updateActiveParams(pushUndo = false) { params ->
+            params.copy(masks = params.masks.map { if (it.id == maskId) transform(it) else it })
+        }
+    }
+
+    fun deleteMask(maskId: String) {
+        updateActiveParams(pushUndo = true) { params ->
+            params.copy(masks = params.masks.filterNot { it.id == maskId })
+        }
+        _uiState.update { state ->
+            state.copy(
+                selectedMaskId = state.activePhoto?.editParams?.masks?.firstOrNull()?.id,
+                showMaskOverlay = false,
+            )
+        }
+    }
+
+    // Import photo from Photo Picker / SAF / .cube LUT
+    fun importPhotoUri(uri: Uri, displayName: String = "IMPORT_${System.currentTimeMillis() % 10000}.JPG") {
+        val id = "uri_${UUID.randomUUID()}"
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val isRaw = ext in setOf("dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef")
+        val item = PhotoItem(
+            id = id,
+            displayName = displayName,
+            sourceUri = uri.toString(),
+            isRaw = isRaw,
+            rawFormat = if (isRaw) ext.uppercase() else "JPEG",
+            cameraModel = "Imported",
+            statusBadge = if (isRaw) "RAW" else "NEW",
+        )
+        _uiState.update { it.copy(photos = listOf(item) + it.photos) }
+        selectPhoto(id)
+        showToast("Loaded $displayName into linear buffer")
+    }
+
+    fun importCubeLut(uri: Uri, fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val content = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("Cannot read LUT file")
+                val lut = FilmSimLibrary.parseCubeLut(content, fileName.substringBeforeLast('.'))
+                    ?: error("Invalid .cube 3D LUT format")
+                _uiState.update { it.copy(customLut = lut) }
+                updateActiveParams(pushUndo = true) {
+                    it.copy(customLutName = lut.title, customLutPath = uri.toString(), customLutStrength = 100f)
+                }
+                showToast("Loaded LUT: ${lut.title} (${lut.size}³)")
+            }.onFailure {
+                showToast("LUT error: ${it.message}")
+            }
+        }
+    }
+
+    // Export config & Foreground Service dispatch
+    fun updateExportConfig(config: ExportConfig) {
+        viewModelScope.launch { settingsStore.saveExportConfig(config) }
+    }
+
+    fun startBatchExport(config: ExportConfig = exportConfig.value, onlySelected: Boolean = false) {
+        val targets = targetBatchPhotos(onlySelected)
+        if (targets.isEmpty()) return
+        viewModelScope.launch { settingsStore.saveExportConfig(config) }
+        BatchExportService.startBatch(app, targets, config)
+        BatchExportWorker.enqueueGuard(app)
+        showToast("Started background export (${targets.size} photo(s))")
+    }
+
+    fun cancelBatchExport() {
+        BatchExportService.cancelBatch(app)
+    }
+
+    // Camera2 state
+    fun updateCameraSettings(transform: (CameraManualSettings) -> CameraManualSettings) {
+        _uiState.update { it.copy(cameraSettings = transform(it.cameraSettings)) }
+    }
+
+    // Sony Sync actions (Camera Sensor OFF)
+    fun discoverSonyWifi() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(sonySearching = true, sonyStatus = "Scanning Wi-Fi network via SSDP (239.255.255.250:1900)…") }
+            val result = sonySsdpClient.discoverContentDirectoryUrl()
+            result.onSuccess { url ->
+                _uiState.update { it.copy(sonyStatus = "Found UPnP server: $url — browsing full-res originals…") }
+                val listRes = sonySsdpClient.browseFullResMedia(url)
+                listRes.onSuccess { items ->
+                    _uiState.update {
+                        it.copy(
+                            sonySearching = false,
+                            sonyRemoteItems = items,
+                            sonyStatus = "Connected • ${items.size} full-res item(s) ready",
+                        )
+                    }
+                }.onFailure { e ->
+                    _uiState.update {
+                        it.copy(sonySearching = false, sonyStatus = "SOAP browse failed: ${e.message}")
+                    }
+                }
+            }.onFailure {
+                _uiState.update {
+                    it.copy(
+                        sonySearching = false,
+                        sonyStatus = "No Sony hotspot detected. Join camera Wi-Fi (DIRECT-xxxx:ILCE-6400) or use USB/SD sync.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshUsbCameras() {
+        val cams = sonyMtpImporter.scanConnectedUsbCameras()
+        _uiState.update { it.copy(usbCameras = cams) }
+    }
+
+    fun scanSafFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(sonyStatus = "Scanning SD card / folder via SAF…") }
+            sonyMtpImporter.scanSafFolderTree(treeUri).onSuccess { files ->
+                _uiState.update {
+                    it.copy(
+                        safFiles = files,
+                        sonyStatus = "Found ${files.size} photo(s) (${files.count { f -> f.isRaw }} RAW)",
+                    )
+                }
+            }.onFailure { e ->
+                _uiState.update { it.copy(sonyStatus = "Folder scan failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun startSonyBackgroundImport(modeLabel: String, count: Int) {
+        SonyImportService.startImport(app, modeLabel, count.coerceAtLeast(1))
+    }
+
+    fun cancelSonyImport() {
+        SonyImportService.cancelImport(app)
+    }
+
+    private fun triggerRender(params: EditParams, debounceMs: Long) {
+        val baseBitmap = _uiState.value.originalBitmap ?: return
+        val lut = _uiState.value.customLut
+        val overlayId = if (_uiState.value.showMaskOverlay) _uiState.value.selectedMaskId else null
+        renderJob?.cancel()
+        renderJob = viewModelScope.launch {
+            if (debounceMs > 0) delay(debounceMs)
+            _uiState.update { it.copy(isRendering = true) }
+            val result = LinearEditProcessor.renderBitmap(
+                source = baseBitmap,
+                params = params,
+                customLut = lut,
+                showMaskOverlayId = overlayId,
+                maxEdgePx = 720,
+            )
+            _uiState.update {
+                it.copy(
+                    renderedBitmap = result.bitmap,
+                    histogram = result.histogram,
+                    renderTimeMs = result.renderTimeMs,
+                    usedNativeEngine = result.usedNativeEngine,
+                    isRendering = false,
+                )
+            }
+        }
+    }
+
+    private fun persistEdit(photo: PhotoItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.savePhotoEdit(
+                photoId = photo.id,
+                displayName = photo.displayName,
+                sourceUri = photo.sourceUri,
+                paramsJson = EditParamsSerializer.toJson(photo.editParams),
+                filmSimName = photo.editParams.filmSim.displayName,
+                autoDiagnosis = photo.autoDiagnosis,
+                autoWbDiagnosis = photo.autoWbDiagnosis,
+            )
+        }
+    }
+
+    private suspend fun loadPreviewBitmap(photo: PhotoItem): Bitmap? = withContext(Dispatchers.IO) {
+        decodedCache[photo.id]?.let { return@withContext it }
+        val bmp = if (photo.drawableResId != null) {
+            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+            BitmapFactory.decodeResource(app.resources, photo.drawableResId, opts)
+        } else if (photo.sourceUri != null) {
+            runCatching {
+                val uri = Uri.parse(photo.sourceUri)
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+            }.getOrNull()
+        } else null
+        if (bmp != null) decodedCache[photo.id] = bmp
+        bmp
+    }
+}
