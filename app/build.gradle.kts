@@ -16,8 +16,13 @@ android {
     applicationId = "com.aistudio.filmsimpocket.rxkwzm"
     minSdk = 26
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    val ciVersionCode = project.findProperty("appVersionCode")
+      ?.toString()?.toIntOrNull()
+      ?.coerceAtLeast(1) ?: 1
+    val ciVersionName = project.findProperty("appVersionName")
+      ?.toString()?.takeIf { it.isNotBlank() } ?: "1.0"
+    versionCode = ciVersionCode
+    versionName = ciVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     val sdkDirPath = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME") ?: ""

@@ -31,6 +31,7 @@ import kotlin.math.sqrt
  * Softly caps adjustments to ±72 warmth and ±52 tint.
  */
 object AutoWbEngine {
+    const val ANALYSIS_MAX_EDGE = 200
     const val MAX_WARMTH = 72f
     const val MAX_TINT = 52f
 
@@ -77,7 +78,8 @@ object AutoWbEngine {
     }
 
     fun analyzeLinear(linearRgb: FloatArray, width: Int, height: Int): AutoWbResult {
-        val n = width * height
+        val (w, h, src) = AutoEditEngine.downsampleForAnalysis(linearRgb, width, height, ANALYSIS_MAX_EDGE)
+        val n = w * h
         if (n <= 0) {
             return AutoWbResult(0f, 0f, "none", "Already balanced", true, false)
         }
@@ -98,13 +100,13 @@ object AutoWbEngine {
         val histGSum = DoubleArray(bins * bins)
         val histBSum = DoubleArray(bins * bins)
 
-        for (y in 0 until height) {
-            val row = y * width
-            for (x in 0 until width) {
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
                 val i = row + x
-                val r = linearRgb[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
-                val g = linearRgb[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
-                val b = linearRgb[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val r = src[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val g = src[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val b = src[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
                 val cMax = max(r, max(g, b))
                 val cMin = min(r, min(g, b))
                 val l = LinearMath.luminance(r, g, b)
@@ -116,7 +118,7 @@ object AutoWbEngine {
                 val chroma = (cMax - cMin) / cMax
 
                 // Opposing natural landscape hue diversity check (sky + green foliage)
-                if (y < height * 0.55f && b > r * 1.35f && b > g * 1.15f && chroma > 0.30f) {
+                if (y < h * 0.55f && b > r * 1.35f && b > g * 1.15f && chroma > 0.30f) {
                     skyHueCount++
                 }
                 if (g > r * 1.30f && g > b * 1.30f && chroma > 0.30f) {
@@ -132,10 +134,10 @@ object AutoWbEngine {
                 }
 
                 // Prefer locally smooth regions (walls, backdrops, gray cards) for mode voting
-                val xr = min(width - 1, x + 1)
-                val dr = abs(linearRgb[(row + xr) * 3] - r)
-                val dg = abs(linearRgb[(row + xr) * 3 + 1] - g)
-                val db = abs(linearRgb[(row + xr) * 3 + 2] - b)
+                val xr = min(w - 1, x + 1)
+                val dr = abs(src[(row + xr) * 3] - r)
+                val dg = abs(src[(row + xr) * 3 + 1] - g)
+                val db = abs(src[(row + xr) * 3 + 2] - b)
                 val grad = dr + dg + db
                 val flatnessW = exp(-grad * 10f).coerceIn(0.15f, 1.0f)
 
@@ -236,9 +238,9 @@ object AutoWbEngine {
         val gains1 = LinearMath.wbGains(warmth, tint)
         var faceR = 0.0; var faceG = 0.0; var faceB = 0.0; var faceCount = 0
         for (i in 0 until n) {
-            val r = linearRgb[i * 3] * gains1[0]
-            val g = linearRgb[i * 3 + 1] * gains1[1]
-            val b = linearRgb[i * 3 + 2] * gains1[2]
+            val r = src[i * 3] * gains1[0]
+            val g = src[i * 3 + 1] * gains1[1]
+            val b = src[i * 3 + 2] * gains1[2]
             val skinW = MaskEngine.classifySkinExposureInvariant(r, g, b)
             if (skinW > 0.35f) {
                 faceR += r

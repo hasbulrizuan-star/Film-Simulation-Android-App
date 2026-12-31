@@ -8,8 +8,13 @@ import com.example.data.FilmSimRepository
 import com.example.data.PhotoItem
 import com.example.editor.pipeline.SafeBitmapDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
 /**
@@ -47,6 +52,15 @@ object SmartCatalogManager {
     const val SMART_PREVIEW_MAX_EDGE = 2560
     const val SMART_PREVIEW_BYTE_THRESHOLD = 12L * 1024L * 1024L
 
+    private val photoLocks = ConcurrentHashMap<String, Mutex>()
+    // Bound concurrent full-res decodes so parallel batch runs overlap I/O safely without OOM
+    private val decodeSemaphore = Semaphore(
+        permits = if (Runtime.getRuntime().maxMemory() >= 512L * 1024L * 1024L) 2 else 1,
+    )
+
+    private fun lockFor(photoId: String): Mutex =
+        photoLocks.computeIfAbsent(photoId) { Mutex() }
+
     fun catalogDir(context: Context): File =
         File(context.filesDir, "filmsim_catalog/smart_previews").apply { mkdirs() }
 
@@ -73,89 +87,103 @@ object SmartCatalogManager {
         photo: PhotoItem,
         repository: FilmSimRepository,
     ): CatalogWorkingBuffer? = withContext(Dispatchers.IO) {
-        val cacheFile = smartPreviewFile(context, photo.id)
-        val uri = photo.sourceUri?.let(Uri::parse)
+        lockFor(photo.id).withLock {
+            val cacheFile = smartPreviewFile(context, photo.id)
+            val uri = photo.sourceUri?.let(Uri::parse)
 
-        val meta = if (uri != null) {
-            SafeBitmapDecoder.readSourceMetadata(context, uri)
-        } else null
+            val meta = if (uri != null) {
+                SafeBitmapDecoder.readSourceMetadata(context, uri)
+            } else null
 
-        // 1. Reuse existing valid Smart Preview if source size & modification timestamp match
-        val existingEntry = runCatching { repository.getCatalogEntry(photo.id) }.getOrNull()
-        val cachedHeader = SmartPreviewCodec.readHeader(cacheFile)
-        val isCacheFresh = cachedHeader != null && (
-            meta == null || (
-                (meta.sizeBytes == 0L || cachedHeader.sourceSizeBytes == meta.sizeBytes) &&
-                    (meta.lastModifiedMs == 0L || cachedHeader.sourceLastModified == meta.lastModifiedMs)
+            // 1. Reuse existing valid Smart Preview if source size & modification timestamp match
+            //    (bypasses decodeSemaphore so cached Smart Previews read in full parallel)
+            val existingEntry = runCatching { repository.getCatalogEntry(photo.id) }.getOrNull()
+            val cachedHeader = SmartPreviewCodec.readHeader(cacheFile)
+            val isCacheFresh = cachedHeader != null && (
+                meta == null || (
+                    (meta.sizeBytes == 0L || cachedHeader.sourceSizeBytes == meta.sizeBytes) &&
+                        (meta.lastModifiedMs == 0L || cachedHeader.sourceLastModified == meta.lastModifiedMs)
+                    )
                 )
-            )
-        if (isCacheFresh && (existingEntry == null || existingEntry.smartPreviewPath == cacheFile.absolutePath)) {
-            val loaded = SmartPreviewCodec.readFsp(cacheFile)
-            if (loaded != null) {
-                val isScaled = loaded.width < loaded.originalWidth || loaded.height < loaded.originalHeight
-                return@withContext CatalogWorkingBuffer(
-                    width = loaded.width,
-                    height = loaded.height,
-                    originalWidth = loaded.originalWidth,
-                    originalHeight = loaded.originalHeight,
-                    isSmartPreviewScaled = isScaled,
-                    isFullSensorLinear = loaded.isFullSensorLinear,
-                    smartPreviewPath = cacheFile.absolutePath,
-                    linearRgb = loaded.linearRgb,
-                )
+            if (isCacheFresh && (existingEntry == null || existingEntry.smartPreviewPath == cacheFile.absolutePath)) {
+                val loaded = SmartPreviewCodec.readFsp(cacheFile)
+                if (loaded != null) {
+                    val isScaled = loaded.width < loaded.originalWidth || loaded.height < loaded.originalHeight
+                    return@withLock CatalogWorkingBuffer(
+                        width = loaded.width,
+                        height = loaded.height,
+                        originalWidth = loaded.originalWidth,
+                        originalHeight = loaded.originalHeight,
+                        isSmartPreviewScaled = isScaled,
+                        isFullSensorLinear = loaded.isFullSensorLinear,
+                        smartPreviewPath = cacheFile.absolutePath,
+                        linearRgb = loaded.linearRgb,
+                    )
+                }
             }
-        }
 
-        // 2. Decode from ORIGINAL full-resolution source (NEVER embedded preview/thumbnail)
-        var origW = 0
-        var origH = 0
-        var isFullSensorLinear = false
-        var fullLinear: FloatArray? = null
+            // 2. Decode from ORIGINAL full-resolution source (NEVER embedded preview/thumbnail)
+            //    Release decodeSemaphore immediately after downscaling so the large full-res buffer
+            //    is eligible for GC before disk write & Room persistence.
+            val built = decodeSemaphore.withPermit {
+                var origW = 0
+                var origH = 0
+                var isFullSensorLinear = false
+                var fullLinear: FloatArray? = null
 
-        if (uri != null && photo.isRaw) {
-            val rawBuf = SafeBitmapDecoder.decodeRawFullSensorViaNative(context, uri, photo.rawFormat)
-            if (rawBuf != null) {
-                origW = rawBuf.width
-                origH = rawBuf.height
-                fullLinear = rawBuf.linearRgb
-                isFullSensorLinear = true
-            }
-        }
+                if (uri != null && photo.isRaw) {
+                    val rawBuf = SafeBitmapDecoder.decodeRawFullSensorViaNative(context, uri, photo.rawFormat)
+                    if (rawBuf != null) {
+                        origW = rawBuf.width
+                        origH = rawBuf.height
+                        fullLinear = rawBuf.linearRgb
+                        isFullSensorLinear = true
+                    }
+                }
 
-        if (fullLinear == null) {
-            val fullBmp: Bitmap? = when {
-                photo.drawableResId != null -> SafeBitmapDecoder.decodeResourceFullResolution(context, photo.drawableResId)
-                uri != null -> SafeBitmapDecoder.decodeUriFullResolution(context, uri)
-                else -> null
-            }
-            if (fullBmp == null || fullBmp.isRecycled) return@withContext null
-            origW = fullBmp.width
-            origH = fullBmp.height
-            fullLinear = SafeBitmapDecoder.bitmapToLinearFloat(fullBmp)
-            if (!fullBmp.isRecycled) fullBmp.recycle()
-        }
+                if (fullLinear == null) {
+                    val fullBmp: Bitmap? = when {
+                        photo.drawableResId != null -> SafeBitmapDecoder.decodeResourceFullResolution(context, photo.drawableResId)
+                        uri != null -> SafeBitmapDecoder.decodeUriFullResolution(context, uri)
+                        else -> null
+                    }
+                    if (fullBmp == null || fullBmp.isRecycled) return@withPermit null
+                    origW = fullBmp.width
+                    origH = fullBmp.height
+                    fullLinear = SafeBitmapDecoder.bitmapToLinearFloat(fullBmp)
+                    if (!fullBmp.isRecycled) fullBmp.recycle()
+                }
 
-        // 3. Build 2560px Linear FP16 Smart Preview only when original exceeds threshold;
-        //    otherwise cache the exact 1:1 original linear buffer.
-        val needsScale = shouldBuildScaledSmartPreview(origW, origH, meta?.sizeBytes ?: 0L)
-        val (spW, spH, spLinear) = if (needsScale && max(origW, origH) > SMART_PREVIEW_MAX_EDGE) {
-            SmartPreviewCodec.downscaleLinearArea(fullLinear, origW, origH, SMART_PREVIEW_MAX_EDGE)
-        } else {
-            Triple(origW, origH, fullLinear)
-        }
-        val isScaled = spW < origW || spH < origH
+                // 3. Build 2560px Linear FP16 Smart Preview only when original exceeds threshold;
+                //    otherwise cache the exact 1:1 original linear buffer.
+                val needsScale = shouldBuildScaledSmartPreview(origW, origH, meta?.sizeBytes ?: 0L)
+                val (spW, spH, spLinear) = if (needsScale && max(origW, origH) > SMART_PREVIEW_MAX_EDGE) {
+                    SmartPreviewCodec.downscaleLinearArea(fullLinear, origW, origH, SMART_PREVIEW_MAX_EDGE)
+                } else {
+                    Triple(origW, origH, fullLinear)
+                }
+                val isScaled = spW < origW || spH < origH
 
-        val fsp = SmartPreviewCodec.FspImage(
-            width = spW,
-            height = spH,
-            originalWidth = origW,
-            originalHeight = origH,
-            sourceSizeBytes = meta?.sizeBytes ?: 0L,
-            sourceLastModified = meta?.lastModifiedMs ?: 0L,
-            isFullSensorLinear = isFullSensorLinear,
-            linearRgb = spLinear,
-        )
-        val fspBytes = runCatching { SmartPreviewCodec.writeFsp(cacheFile, fsp) }.getOrDefault(0L)
+                SmartPreviewCodec.FspImage(
+                    width = spW,
+                    height = spH,
+                    originalWidth = origW,
+                    originalHeight = origH,
+                    sourceSizeBytes = meta?.sizeBytes ?: 0L,
+                    sourceLastModified = meta?.lastModifiedMs ?: 0L,
+                    isFullSensorLinear = isFullSensorLinear,
+                    linearRgb = spLinear,
+                ) to isScaled
+            } ?: return@withLock null
+
+            val (fsp, isScaled) = built
+            val spW = fsp.width
+            val spH = fsp.height
+            val origW = fsp.originalWidth
+            val origH = fsp.originalHeight
+            val isFullSensorLinear = fsp.isFullSensorLinear
+            val spLinear = fsp.linearRgb
+            val fspBytes = runCatching { SmartPreviewCodec.writeFsp(cacheFile, fsp) }.getOrDefault(0L)
 
         runCatching {
             repository.saveCatalogEntry(
@@ -189,6 +217,7 @@ object SmartCatalogManager {
             smartPreviewPath = cacheFile.absolutePath,
             linearRgb = spLinear,
         )
+        }
     }
 
     suspend fun deleteCatalogEntry(
@@ -196,8 +225,11 @@ object SmartCatalogManager {
         photoId: String,
         repository: FilmSimRepository,
     ) = withContext(Dispatchers.IO) {
-        runCatching { smartPreviewFile(context, photoId).delete() }
-        runCatching { repository.deleteCatalogEntry(photoId) }
+        lockFor(photoId).withLock {
+            runCatching { smartPreviewFile(context, photoId).delete() }
+            runCatching { repository.deleteCatalogEntry(photoId) }
+        }
+        photoLocks.remove(photoId)
     }
 
     fun totalCacheBytes(context: Context): Long {

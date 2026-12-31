@@ -5,6 +5,8 @@ import com.example.catalog.SmartPreviewCodec
 import com.example.data.EditParams
 import com.example.data.RawDecodeMode
 import com.example.data.ResizePreset
+import com.example.editor.auto.AutoEditEngine
+import com.example.editor.auto.AutoWbEngine
 import com.example.editor.pipeline.LinearEditProcessor
 import com.example.export.BatchExportEngine
 import kotlinx.coroutines.test.runTest
@@ -145,5 +147,37 @@ class SmartCatalogAndExportTest {
         assertEquals(h, result.bitmap.height)
         assertArrayEquals("Catalog working buffer must remain immutable", snapshot, catalogBuf, 0f)
         result.bitmap.recycle()
+    }
+
+    @Test
+    fun `AutoEdit and AutoWb subsample 2560px smart previews accurately and keep small buffers exact`() {
+        val smallW = 64
+        val smallH = 48
+        val small = FloatArray(smallW * smallH * 3) { 0.18f }
+        val (sw, sh, same) = AutoEditEngine.downsampleForAnalysis(small, smallW, smallH, AutoEditEngine.ANALYSIS_MAX_EDGE)
+        assertEquals(smallW, sw)
+        assertEquals(smallH, sh)
+        assertTrue(same === small)
+
+        // Realistic 2560x1707 underexposed warm-cast Smart Preview
+        val largeW = 2560
+        val largeH = 1707
+        val large = FloatArray(largeW * largeH * 3)
+        for (i in 0 until largeW * largeH) {
+            large[i * 3] = 0.08f
+            large[i * 3 + 1] = 0.06f
+            large[i * 3 + 2] = 0.04f
+        }
+        val (dw, dh, down) = AutoEditEngine.downsampleForAnalysis(large, largeW, largeH, AutoEditEngine.ANALYSIS_MAX_EDGE)
+        assertEquals(256, dw)
+        assertEquals(170, dh)
+        assertEquals(0.08f, down[0], 1e-4f)
+        assertEquals(0.06f, down[1], 1e-4f)
+        assertEquals(0.04f, down[2], 1e-4f)
+
+        val autoRes = AutoEditEngine.analyzeLinear(large, largeW, largeH)
+        assertTrue("Underexposed Smart Preview should lift exposure, got ${autoRes.exposure}", autoRes.exposure > 0.5f)
+        val wbRes = AutoWbEngine.analyzeLinear(large, largeW, largeH)
+        assertTrue("Warm-cast Smart Preview should cool warmth, got ${wbRes.warmth}", wbRes.warmth < -5f)
     }
 }

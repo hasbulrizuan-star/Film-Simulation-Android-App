@@ -38,6 +38,9 @@ import com.example.sony.SonySsdpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,8 +49,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.min
 
 enum class EditorTab(val label: String) {
     FILM("Film"),
@@ -361,22 +369,72 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun batchWorkerCount(): Int {
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+        val maxMemMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        val heapCap = when {
+            maxMemMb >= 768L -> 4
+            maxMemMb >= 512L -> 3
+            else -> 2
+        }
+        return min(cores, heapCap)
+    }
+
+    private suspend fun runParallelBatch(
+        label: String,
+        targets: List<PhotoItem>,
+        analyzer: (PhotoItem, CatalogWorkingBuffer) -> Pair<EditParams, String>,
+    ): Pair<Map<String, Pair<EditParams, String>>, Int> {
+        val results = ConcurrentHashMap<String, Pair<EditParams, String>>()
+        val completed = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val semaphore = Semaphore(batchWorkerCount())
+        val total = targets.size
+
+        withContext(Dispatchers.Default) {
+            coroutineScope {
+                targets.map { p ->
+                    async {
+                        semaphore.withPermit {
+                            try {
+                                val buf = loadCatalogBuffer(p)
+                                if (buf != null) {
+                                    results[p.id] = analyzer(p, buf)
+                                } else {
+                                    failed.incrementAndGet()
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                failed.incrementAndGet()
+                            } finally {
+                                val done = completed.incrementAndGet()
+                                _uiState.update {
+                                    it.copy(batchBusyLabel = "$label $done/$total • ${p.displayName}")
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+        return results to failed.get()
+    }
+
     fun runBatchAutoAll(onlySelected: Boolean = false) {
         val targets = targetBatchPhotos(onlySelected)
         if (targets.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBatchBusy = true, batchBusyLabel = "Auto Edit 0/${targets.size}…") }
             try {
-                val updatedMap = HashMap<String, Pair<EditParams, String>>()
-                withContext(Dispatchers.Default) {
-                    targets.forEachIndexed { index, p ->
-                        _uiState.update {
-                            it.copy(batchBusyLabel = "Auto Edit ${index + 1}/${targets.size} • ${p.displayName}")
-                        }
-                        val buf = loadCatalogBuffer(p) ?: return@forEachIndexed
-                        val res = AutoEditEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
-                        updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
-                    }
+                val (updatedMap, failedCount) = runParallelBatch("Auto Edit", targets) { p, buf ->
+                    val res = AutoEditEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
+                    res.applyTo(p.editParams) to res.diagnosis
+                }
+                val toast = if (failedCount > 0) {
+                    "Auto Edit applied to ${updatedMap.size} photo(s) ($failedCount skipped)"
+                } else {
+                    "Auto Edit applied to ${updatedMap.size} photo(s)"
                 }
                 _uiState.update { state ->
                     state.copy(
@@ -389,7 +447,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
                                 statusBadge = "AUTO",
                             ) else p
                         },
-                        statusToast = "Auto Edit applied to ${updatedMap.size} photo(s)",
+                        statusToast = toast,
                     )
                 }
                 _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
@@ -409,16 +467,14 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _uiState.update { it.copy(isBatchBusy = true, batchBusyLabel = "Auto WB 0/${targets.size}…") }
             try {
-                val updatedMap = HashMap<String, Pair<EditParams, String>>()
-                withContext(Dispatchers.Default) {
-                    targets.forEachIndexed { index, p ->
-                        _uiState.update {
-                            it.copy(batchBusyLabel = "Auto WB ${index + 1}/${targets.size} • ${p.displayName}")
-                        }
-                        val buf = loadCatalogBuffer(p) ?: return@forEachIndexed
-                        val res = AutoWbEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
-                        updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
-                    }
+                val (updatedMap, failedCount) = runParallelBatch("Auto WB", targets) { p, buf ->
+                    val res = AutoWbEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
+                    res.applyTo(p.editParams) to res.diagnosis
+                }
+                val toast = if (failedCount > 0) {
+                    "Auto WB balanced ${updatedMap.size} photo(s) ($failedCount skipped)"
+                } else {
+                    "Auto WB balanced ${updatedMap.size} photo(s)"
                 }
                 _uiState.update { state ->
                     state.copy(
@@ -431,7 +487,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
                                 statusBadge = if (p.statusBadge == "NEW" || p.statusBadge == "READY" || p.statusBadge == "RAW") "WB" else p.statusBadge,
                             ) else p
                         },
-                        statusToast = "Auto WB balanced ${updatedMap.size} photo(s)",
+                        statusToast = toast,
                     )
                 }
                 _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }

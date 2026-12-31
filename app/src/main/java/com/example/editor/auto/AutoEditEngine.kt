@@ -28,6 +28,61 @@ import kotlin.math.sqrt
  *   Backlit, Foliage, Blue Sky, Warm, and Vivid scenes.
  */
 object AutoEditEngine {
+    const val ANALYSIS_MAX_EDGE = 256
+
+    /**
+     * Fast O(dstW * dstH) linear-space subsampler for exposure and color analysis.
+     * Returns the original buffer untouched when already <= maxEdge.
+     * Uses a 2x2 neighborhood box average per output cell when stride >= 2 to prevent aliasing
+     * without scanning millions of unused pixels.
+     */
+    internal fun downsampleForAnalysis(
+        linearRgb: FloatArray,
+        width: Int,
+        height: Int,
+        maxEdge: Int,
+    ): Triple<Int, Int, FloatArray> {
+        val maxDim = max(width, height)
+        if (width <= 0 || height <= 0 || maxEdge <= 0 || maxDim <= maxEdge) {
+            return Triple(width, height, linearRgb)
+        }
+        val scale = maxEdge.toFloat() / maxDim.toFloat()
+        val dstW = (width * scale).toInt().coerceAtLeast(1)
+        val dstH = (height * scale).toInt().coerceAtLeast(1)
+        val out = FloatArray(dstW * dstH * 3)
+        val stepX = width.toFloat() / dstW.toFloat()
+        val stepY = height.toFloat() / dstH.toFloat()
+        val useBox = stepX >= 2f && stepY >= 2f
+        val halfDx = (stepX * 0.25f).toInt().coerceAtLeast(1)
+        val halfDy = (stepY * 0.25f).toInt().coerceAtLeast(1)
+
+        for (dy in 0 until dstH) {
+            val cy = (((dy + 0.5f) * stepY).toInt()).coerceIn(0, height - 1)
+            for (dx in 0 until dstW) {
+                val cx = (((dx + 0.5f) * stepX).toInt()).coerceIn(0, width - 1)
+                val outIdx = (dy * dstW + dx) * 3
+                if (useBox) {
+                    val y0 = (cy - halfDy).coerceIn(0, height - 1)
+                    val y1 = (cy + halfDy).coerceIn(0, height - 1)
+                    val x0 = (cx - halfDx).coerceIn(0, width - 1)
+                    val x1 = (cx + halfDx).coerceIn(0, width - 1)
+                    val i00 = (y0 * width + x0) * 3
+                    val i01 = (y0 * width + x1) * 3
+                    val i10 = (y1 * width + x0) * 3
+                    val i11 = (y1 * width + x1) * 3
+                    out[outIdx] = (linearRgb[i00] + linearRgb[i01] + linearRgb[i10] + linearRgb[i11]) * 0.25f
+                    out[outIdx + 1] = (linearRgb[i00 + 1] + linearRgb[i01 + 1] + linearRgb[i10 + 1] + linearRgb[i11 + 1]) * 0.25f
+                    out[outIdx + 2] = (linearRgb[i00 + 2] + linearRgb[i01 + 2] + linearRgb[i10 + 2] + linearRgb[i11 + 2]) * 0.25f
+                } else {
+                    val srcIdx = (cy * width + cx) * 3
+                    out[outIdx] = linearRgb[srcIdx]
+                    out[outIdx + 1] = linearRgb[srcIdx + 1]
+                    out[outIdx + 2] = linearRgb[srcIdx + 2]
+                }
+            }
+        }
+        return Triple(dstW, dstH, out)
+    }
 
     enum class FaceExposureState(val label: String) {
         NONE("No face"),
@@ -122,7 +177,8 @@ object AutoEditEngine {
     }
 
     fun analyzeLinear(linearRgb: FloatArray, width: Int, height: Int): AutoEditResult {
-        val n = width * height
+        val (w, h, src) = downsampleForAnalysis(linearRgb, width, height, ANALYSIS_MAX_EDGE)
+        val n = w * h
         val lumas = FloatArray(n)
         val skinWeights = FloatArray(n)
 
@@ -138,21 +194,21 @@ object AutoEditEngine {
         var borderLumaSum = 0f
         var borderCount = 0
 
-        for (y in 0 until height) {
-            val isBorder = y < height * 0.16f || y > height * 0.84f
-            val isUpper = y < height * 0.55f
-            for (x in 0 until width) {
-                val i = y * width + x
-                val r = linearRgb[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
-                val g = linearRgb[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
-                val b = linearRgb[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
+        for (y in 0 until h) {
+            val isBorder = y < h * 0.16f || y > h * 0.84f
+            val isUpper = y < h * 0.55f
+            for (x in 0 until w) {
+                val i = y * w + x
+                val r = src[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
+                val g = src[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
+                val b = src[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
                 val l = LinearMath.luminance(r, g, b)
                 lumas[i] = l
                 // Keep highlight skin detectable; emissive streetlamps in dark scenes are rejected
                 // contextually in the 20x20 grid check below (p50 < 0.06 && cellLuma >> p50).
                 skinWeights[i] = MaskEngine.classifySkinExposureInvariant(r, g, b)
 
-                if (isBorder || x < width * 0.12f || x > width * 0.88f) {
+                if (isBorder || x < w * 0.12f || x > w * 0.88f) {
                     borderLumaSum += l
                     borderCount++
                 }
@@ -200,14 +256,14 @@ object AutoEditEngine {
         val cellChroma = Array(grid) { FloatArray(grid) }
         val cellCount = Array(grid) { IntArray(grid) }
 
-        for (y in 0 until height) {
-            val gy = (y * grid / height).coerceIn(0, grid - 1)
-            for (x in 0 until width) {
-                val gx = (x * grid / width).coerceIn(0, grid - 1)
-                val i = y * width + x
-                val r = linearRgb[i * 3].coerceAtLeast(0f)
-                val g = linearRgb[i * 3 + 1].coerceAtLeast(0f)
-                val b = linearRgb[i * 3 + 2].coerceAtLeast(0f)
+        for (y in 0 until h) {
+            val gy = (y * grid / h).coerceIn(0, grid - 1)
+            for (x in 0 until w) {
+                val gx = (x * grid / w).coerceIn(0, grid - 1)
+                val i = y * w + x
+                val r = src[i * 3].coerceAtLeast(0f)
+                val g = src[i * 3 + 1].coerceAtLeast(0f)
+                val b = src[i * 3 + 2].coerceAtLeast(0f)
                 val cMax = max(r, max(g, b))
                 val cMin = min(r, min(g, b))
                 val chroma = if (cMax > 1e-4f) (cMax - cMin) / cMax else 0f
@@ -282,34 +338,35 @@ object AutoEditEngine {
         }
         val borderTouchCount = listOf(touchesTop, touchesBottom, touchesLeft, touchesRight).count { it }
 
-        // Gather face skin + background non-skin luminance statistics
-        val faceLumas = ArrayList<Float>()
-        val nonFaceLumas = ArrayList<Float>()
+        // Gather face skin + background non-skin luminance statistics in primitive FloatArrays (zero boxing)
+        val faceLumas = FloatArray(n)
+        val nonFaceLumas = FloatArray(n)
+        var fnRaw = 0
+        var nonFaceCount = 0
         var faceRSum = 0f; var faceGSum = 0f; var faceBSum = 0f
         var faceLumaSum = 0.0; var faceLumaSqSum = 0.0
 
-        for (y in 0 until height) {
-            val gy = (y * grid / height).coerceIn(0, grid - 1)
-            for (x in 0 until width) {
-                val gx = (x * grid / width).coerceIn(0, grid - 1)
-                val i = y * width + x
+        for (y in 0 until h) {
+            val gy = (y * grid / h).coerceIn(0, grid - 1)
+            for (x in 0 until w) {
+                val gx = (x * grid / w).coerceIn(0, grid - 1)
+                val i = y * w + x
                 val l = lumas[i]
                 if (faceCellCount >= 2 && expandedFace[gy][gx] && skinWeights[i] > 0.25f) {
-                    faceLumas.add(l)
-                    faceRSum += linearRgb[i * 3].coerceAtLeast(0f)
-                    faceGSum += linearRgb[i * 3 + 1].coerceAtLeast(0f)
-                    faceBSum += linearRgb[i * 3 + 2].coerceAtLeast(0f)
+                    faceLumas[fnRaw++] = l
+                    faceRSum += src[i * 3].coerceAtLeast(0f)
+                    faceGSum += src[i * 3 + 1].coerceAtLeast(0f)
+                    faceBSum += src[i * 3 + 2].coerceAtLeast(0f)
                     faceLumaSum += l
                     faceLumaSqSum += l * l
                 } else {
-                    nonFaceLumas.add(l)
+                    nonFaceLumas[nonFaceCount++] = l
                 }
             }
         }
 
         // Uniform beige-wall false-positive guard:
         // huge frame coverage (>52% grid) or touching >=3 frame edges with near-zero internal contrast
-        val fnRaw = faceLumas.size
         val faceMeanL = if (fnRaw > 0) (faceLumaSum / fnRaw).toFloat() else 0f
         val faceStdDev = if (fnRaw > 1) {
             sqrt(((faceLumaSqSum / fnRaw) - (faceMeanL * faceMeanL)).coerceAtLeast(0.0)).toFloat()
@@ -355,8 +412,8 @@ object AutoEditEngine {
         }
 
         if (faceDetected) {
-            faceLumas.sort()
-            val fn = faceLumas.size
+            java.util.Arrays.sort(faceLumas, 0, fnRaw)
+            val fn = fnRaw
             val fP15 = faceLumas[(fn * 0.15f).toInt().coerceIn(0, fn - 1)]
             val fP50 = faceLumas[(fn * 0.50f).toInt().coerceIn(0, fn - 1)]
             val fP90 = faceLumas[(fn * 0.90f).toInt().coerceIn(0, fn - 1)]
@@ -364,9 +421,9 @@ object AutoEditEngine {
             // Exposure-normalized true CIE D65 L*a*b* ITA° skin-tone classification.
             // Anchor normalization gently against the scene's non-face background when the entire
             // frame is severely under/overexposed so Fair skin at -2 EV stays classified as Fair.
-            val bgMedian = if (nonFaceLumas.isNotEmpty()) {
-                nonFaceLumas.sort()
-                nonFaceLumas[(nonFaceLumas.size * 0.55f).toInt().coerceIn(0, nonFaceLumas.size - 1)]
+            val bgMedian = if (nonFaceCount > 0) {
+                java.util.Arrays.sort(nonFaceLumas, 0, nonFaceCount)
+                nonFaceLumas[(nonFaceCount * 0.55f).toInt().coerceIn(0, nonFaceCount - 1)]
             } else {
                 p50
             }
@@ -584,8 +641,8 @@ object AutoEditEngine {
             else -> if (p02 * 2f.pow(exposureEv) > 0.035f) -14f else -4f
         }
 
-        if (faceDetected && faceLumas.isNotEmpty()) {
-            val fP50 = faceLumas[(faceLumas.size * 0.50f).toInt().coerceIn(0, faceLumas.size - 1)]
+        if (faceDetected && fnRaw > 0) {
+            val fP50 = faceLumas[(fnRaw * 0.50f).toInt().coerceIn(0, fnRaw - 1)]
             val finalSim = simulateToneLuma(fP50, exposureEv, blacks, shadows, highlights, whites, contrast)
             projectedSkinSrgb = LinearMath.linearToSrgb(finalSim)
         }
