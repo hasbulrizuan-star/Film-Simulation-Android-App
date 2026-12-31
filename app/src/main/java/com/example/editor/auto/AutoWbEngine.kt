@@ -86,6 +86,7 @@ object AutoWbEngine {
 
         // ---- Stage 1: Gather clean non-clipped, non-noise chromaticity statistics ----
         var neutR = 0.0; var neutG = 0.0; var neutB = 0.0; var neutCount = 0
+        var brightNeutR = 0.0; var brightNeutG = 0.0; var brightNeutB = 0.0; var brightNeutCount = 0
         var wpR = 0.0; var wpG = 0.0; var wpB = 0.0; var wpCount = 0
         var skyHueCount = 0
         var foliageHueCount = 0
@@ -99,6 +100,8 @@ object AutoWbEngine {
         val histRSum = DoubleArray(bins * bins)
         val histGSum = DoubleArray(bins * bins)
         val histBSum = DoubleArray(bins * bins)
+        val histChromaSum = DoubleArray(bins * bins)
+        val histLumaSum = DoubleArray(bins * bins)
 
         for (y in 0 until h) {
             val row = y * w
@@ -129,27 +132,37 @@ object AutoWbEngine {
                 if (chroma < 0.14f && l in 0.04f..0.90f) {
                     neutR += r; neutG += g; neutB += b; neutCount++
                 }
+                // Bright achromatic subject anchor (e.g. white cat, white shirt, gray paper)
+                // Sitting in front of a saturated colored wall this anchors true white even at 2% area!
+                if (chroma < 0.16f && l in 0.36f..0.94f && cMax < 0.96f) {
+                    brightNeutR += r; brightNeutG += g; brightNeutB += b; brightNeutCount++
+                }
                 if (chroma < 0.18f && l in 0.62f..0.94f) {
                     wpR += r; wpG += g; wpB += b; wpCount++
                 }
 
-                // Prefer locally smooth regions (walls, backdrops, gray cards) for mode voting
+                // Prefer locally smooth regions, mildly downweighting hyper-saturated painted walls
+                // so a large flat blue/red wall doesn't drown out smaller neutral surfaces.
                 val xr = min(w - 1, x + 1)
                 val dr = abs(src[(row + xr) * 3] - r)
                 val dg = abs(src[(row + xr) * 3 + 1] - g)
                 val db = abs(src[(row + xr) * 3 + 2] - b)
                 val grad = dr + dg + db
                 val flatnessW = exp(-grad * 10f).coerceIn(0.15f, 1.0f)
+                val satPenalty = 1f - 0.55f * ((chroma - 0.45f) / 0.55f).coerceIn(0f, 1f)
+                val voteW = flatnessW * satPenalty
 
                 val lrg = ln(r / g).coerceIn(histMin, histMin + histSpan - 1e-4f)
                 val lbg = ln(b / g).coerceIn(histMin, histMin + histSpan - 1e-4f)
                 val bx = (((lrg - histMin) / histSpan) * bins).toInt().coerceIn(0, bins - 1)
                 val by = (((lbg - histMin) / histSpan) * bins).toInt().coerceIn(0, bins - 1)
                 val bi = by * bins + bx
-                histW[bi] += flatnessW
-                histRSum[bi] += r * flatnessW
-                histGSum[bi] += g * flatnessW
-                histBSum[bi] += b * flatnessW
+                histW[bi] += voteW
+                histRSum[bi] += r * voteW
+                histGSum[bi] += g * voteW
+                histBSum[bi] += b * voteW
+                histChromaSum[bi] += chroma * voteW
+                histLumaSum[bi] += l * voteW
             }
         }
 
@@ -161,7 +174,9 @@ object AutoWbEngine {
         val isNaturalMultiHueScene =
             skyHueCount > validCount * 0.08f && foliageHueCount > validCount * 0.14f
 
-        val hasStrongNeutral = neutCount >= max(16, (validCount * 0.14f).toInt())
+        val hasStrongNeutral = neutCount >= max(16, (validCount * 0.12f).toInt())
+        val hasBrightNeutralAnchor = brightNeutCount >= max(8, (validCount * 0.02f).toInt()) ||
+            neutCount >= max(12, (validCount * 0.035f).toInt())
         val hasWp = wpCount >= max(10, (validCount * 0.06f).toInt())
 
         // Find dominant tight cluster in 2D log-chromaticity space (3x3 smoothed peak)
@@ -186,6 +201,7 @@ object AutoWbEngine {
         }
 
         var modeR = 0.0; var modeG = 0.0; var modeB = 0.0; var modeW = 0.0
+        var modeChromaSum = 0.0; var modeLumaSum = 0.0
         for (dy in -1..1) {
             val row = (bestBy + dy) * bins
             for (dx in -1..1) {
@@ -193,13 +209,95 @@ object AutoWbEngine {
                 modeR += histRSum[bi]
                 modeG += histGSum[bi]
                 modeB += histBSum[bi]
+                modeChromaSum += histChromaSum[bi]
+                modeLumaSum += histLumaSum[bi]
                 modeW += histW[bi]
             }
         }
+        val modeMeanR = if (modeW > 1e-4) (modeR / modeW).toFloat() else 1f
+        val modeMeanG = if (modeW > 1e-4) (modeG / modeW).toFloat() else 1f
+        val modeMeanB = if (modeW > 1e-4) (modeB / modeW).toFloat() else 1f
+        val modeChroma = if (modeW > 1e-4) (modeChromaSum / modeW).toFloat() else 0f
+        val modeLuma = if (modeW > 1e-4) (modeLumaSum / modeW).toFloat() else 0.18f
+        val modeLrg = ln(max(modeMeanR, 1e-4f) / max(modeMeanG, 1e-4f))
+        val modeLbg = ln(max(modeMeanB, 1e-4f) / max(modeMeanG, 1e-4f))
+        val rawModeWarmth = if (modeW > 1e-4) {
+            (ln(max(modeMeanB, 1e-4f) / max(modeMeanR, 1e-4f)) / (2f * LinearMath.WB_WARMTH_K)) * 100f
+        } else 0f
+        val rawModeTint = if (modeW > 1e-4) {
+            (ln(max(modeMeanG, 1e-4f) / sqrt(max(modeMeanR * modeMeanB, 1e-8f))) / (1.5f * LinearMath.WB_TINT_K)) * 100f
+        } else 0f
+        val modeOutsideIlluminantGamut = abs(rawModeWarmth) > 80f || abs(rawModeTint) > 62f
+
         val modeFix = if (modeW > 1e-4) {
-            LinearMath.wbGainsInverse((modeR / modeW).toFloat(), (modeG / modeW).toFloat(), (modeB / modeW).toFloat())
+            LinearMath.wbGainsInverse(modeMeanR, modeMeanG, modeMeanB)
         } else {
             0f to 0f
+        }
+
+        // Minimal-Saturation Consistency Guard (Colored-Backdrop Detector):
+        // A true global illuminant cast (tungsten, shade blue, fluorescent, magenta) lies within
+        // plausible blackbody/illuminant bounds (|rawW| <= 80, |rawT| <= 62), reduces saturation on
+        // neutral surfaces, and moves shaded skin ONTO the skin locus.
+        // A painted colored wall (e.g. royal blue wall behind a slightly cool-bounced white cat)
+        // exceeds natural illuminant bounds and makes the bright subject vivid orange when "corrected"
+        // (even accidentally mimicking human skin hue!).
+        var brightSubjR = 0.0; var brightSubjG = 0.0; var brightSubjB = 0.0
+        var brightSubjPreChroma = 0.0; var brightSubjPostChroma = 0.0
+        var brightSubjSkinCount = 0; var brightSubjCount = 0
+        var coloredBackdropDetected = false
+
+        if (!hasStrongNeutral && !hasBrightNeutralAnchor && !isNaturalMultiHueScene &&
+            modeChroma > 0.42f && (abs(modeFix.first) > 18f || abs(modeFix.second) > 15f)
+        ) {
+            val testGains = LinearMath.wbGains(
+                modeFix.first.coerceIn(-MAX_WARMTH, MAX_WARMTH),
+                modeFix.second.coerceIn(-MAX_TINT, MAX_TINT),
+            )
+            val lumaFloor = max(0.32f, modeLuma * 1.10f)
+            for (i in 0 until n) {
+                val r = src[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val g = src[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val b = src[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val cMax = max(r, max(g, b))
+                val cMin = min(r, min(g, b))
+                val l = LinearMath.luminance(r, g, b)
+                if (cMax >= 0.96f || l < lumaFloor) continue
+
+                val preC = (cMax - cMin) / cMax
+                if (preC >= 0.34f) continue // Only inspect near-neutral / lightly bounced bright subjects
+
+                val lrg = ln(r / g)
+                val lbg = ln(b / g)
+                val distMode = sqrt((lrg - modeLrg) * (lrg - modeLrg) + (lbg - modeLbg) * (lbg - modeLbg))
+                if (distMode < 0.40f) continue
+
+                val tr = r * testGains[0]
+                val tg = g * testGains[1]
+                val tb = b * testGains[2]
+                val tMax = max(tr, max(tg, tb))
+                val tMin = min(tr, min(tg, tb))
+                val postC = if (tMax > 1e-4f) (tMax - tMin) / tMax else 0f
+                if (MaskEngine.classifySkinExposureInvariant(tr, tg, tb) > 0.38f) {
+                    brightSubjSkinCount++
+                }
+                brightSubjR += r; brightSubjG += g; brightSubjB += b
+                brightSubjPreChroma += preC
+                brightSubjPostChroma += postC
+                brightSubjCount++
+            }
+            if (brightSubjCount >= max(8, (validCount * 0.02f).toInt())) {
+                val avgPre = (brightSubjPreChroma / brightSubjCount).toFloat()
+                val avgPost = (brightSubjPostChroma / brightSubjCount).toFloat()
+                val skinFrac = brightSubjSkinCount.toFloat() / brightSubjCount
+                // Reject wall-driven shift when the mode is outside real illuminant bounds OR
+                // when it turns a low-chroma non-skin subject vivid/orange.
+                if (avgPre < 0.30f && avgPost > avgPre + 0.14f &&
+                    (modeOutsideIlluminantGamut || skinFrac < 0.45f)
+                ) {
+                    coloredBackdropDetected = true
+                }
+            }
         }
 
         var (warmth, tint) = when {
@@ -219,6 +317,24 @@ object AutoWbEngine {
                 } else {
                     nFix
                 }
+            }
+            hasBrightNeutralAnchor -> {
+                // Anchor on bright white/neutral subject (e.g. white cat in front of a blue wall)
+                val useBright = brightNeutCount >= max(8, (validCount * 0.02f).toInt())
+                val aR = if (useBright) (brightNeutR / brightNeutCount).toFloat() else (neutR / neutCount).toFloat()
+                val aG = if (useBright) (brightNeutG / brightNeutCount).toFloat() else (neutG / neutCount).toFloat()
+                val aB = if (useBright) (brightNeutB / brightNeutCount).toFloat() else (neutB / neutCount).toFloat()
+                LinearMath.wbGainsInverse(aR, aG, aB)
+            }
+            coloredBackdropDetected -> {
+                // Gentle correction anchored strictly on the lightly bounced bright subject,
+                // never the saturated colored wall behind it (clamped conservatively).
+                val sFix = LinearMath.wbGainsInverse(
+                    (brightSubjR / brightSubjCount).toFloat(),
+                    (brightSubjG / brightSubjCount).toFloat(),
+                    (brightSubjB / brightSubjCount).toFloat(),
+                )
+                (sFix.first * 0.80f).coerceIn(-22f, 22f) to (sFix.second * 0.80f).coerceIn(-16f, 16f)
             }
             isNaturalMultiHueScene -> {
                 // Strong blue sky + lush green leaves means daylight is already near-neutral;
@@ -250,7 +366,8 @@ object AutoWbEngine {
             }
         }
 
-        val usedFaceAnchor = !isNaturalMultiHueScene && faceCount >= max(24, n / 55)
+        val usedFaceAnchor = !isNaturalMultiHueScene && !hasBrightNeutralAnchor && !coloredBackdropDetected &&
+            faceCount >= max(24, n / 55)
         var detectedCast = "neutral"
 
         if (usedFaceAnchor && !hasStrongNeutral) {

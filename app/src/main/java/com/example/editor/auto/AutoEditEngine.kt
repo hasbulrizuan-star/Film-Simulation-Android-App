@@ -106,6 +106,13 @@ object AutoEditEngine {
         GENERAL("Balanced Scene"),
     }
 
+    enum class FaceRecoveryMode(val label: String) {
+        NONE("None"),
+        FACE_PRIMARY("Face priority"),
+        HIGHLIGHT_FALLBACK_UNDEREXPOSED("Highlight priority (skin too dark)"),
+        HIGHLIGHT_FALLBACK_OVEREXPOSED("Highlight priority (skin clipped)"),
+    }
+
     enum class SkinToneBand(val label: String, val targetSrgb: Float, val highlightCeilingLinearP90: Float) {
         FAIR("Fair", 0.68f, 0.68f),
         MEDIUM("Medium", 0.62f, 0.62f),
@@ -130,6 +137,7 @@ object AutoEditEngine {
         val darkAnchorFound: Boolean,
         val projectedSkinSrgb: Float?,
         val diagnosis: String,
+        val faceRecoveryMode: FaceRecoveryMode = FaceRecoveryMode.NONE,
     ) {
         fun applyTo(base: EditParams, strength01: Float = 1f): EditParams {
             val s = strength01.coerceIn(0f, 1f)
@@ -345,6 +353,8 @@ object AutoEditEngine {
         var nonFaceCount = 0
         var faceRSum = 0f; var faceGSum = 0f; var faceBSum = 0f
         var faceLumaSum = 0.0; var faceLumaSqSum = 0.0
+        var faceClampedClipCount = 0
+        var faceCrushedCount = 0
 
         for (y in 0 until h) {
             val gy = (y * grid / h).coerceIn(0, grid - 1)
@@ -353,12 +363,26 @@ object AutoEditEngine {
                 val i = y * w + x
                 val l = lumas[i]
                 if (faceCellCount >= 2 && expandedFace[gy][gx] && skinWeights[i] > 0.25f) {
+                    val rf = src[i * 3].coerceAtLeast(0f)
+                    val gf = src[i * 3 + 1].coerceAtLeast(0f)
+                    val bf = src[i * 3 + 2].coerceAtLeast(0f)
                     faceLumas[fnRaw++] = l
-                    faceRSum += src[i * 3].coerceAtLeast(0f)
-                    faceGSum += src[i * 3 + 1].coerceAtLeast(0f)
-                    faceBSum += src[i * 3 + 2].coerceAtLeast(0f)
+                    faceRSum += rf
+                    faceGSum += gf
+                    faceBSum += bf
                     faceLumaSum += l
                     faceLumaSqSum += l * l
+
+                    // Detect sensor/8-bit hard clipping (channel pinned at ~1.0 wall) vs unclipped HDR float
+                    val cMax = max(rf, max(gf, bf))
+                    val cMin = min(rf, min(gf, bf))
+                    if (cMax in 0.985f..1.005f && (cMin >= 0.85f || (rf >= 0.985f && gf < 0.94f))) {
+                        faceClampedClipCount++
+                    }
+                    // Detect deeply crushed shadow floor where heavy lifting amplifies chroma noise
+                    if (l < 0.012f) {
+                        faceCrushedCount++
+                    }
                 } else {
                     nonFaceLumas[nonFaceCount++] = l
                 }
@@ -389,6 +413,7 @@ object AutoEditEngine {
         var dehaze = 4f
 
         var faceState = FaceExposureState.NONE
+        var faceRecoveryMode = FaceRecoveryMode.NONE
         var skinToneBand: SkinToneBand? = null
         var projectedSkinSrgb: Float? = null
 
@@ -447,61 +472,103 @@ object AutoEditEngine {
             }
 
             val targetLinear = LinearMath.srgbToLinear(skinToneBand.targetSrgb)
+            val faceClippedFrac = faceClampedClipCount.toFloat() / fn
+            val faceCrushedFrac = faceCrushedCount.toFloat() / fn
+            val requiredEvToTarget = log2((targetLinear / max(fP50, 0.002f)).coerceIn(0.05f, 32f))
+
             faceState = when {
                 fP90 > fP15 * 4.0f && fP15 < 0.12f -> FaceExposureState.SPLIT_LIT
                 fP50 < targetLinear * 0.48f -> FaceExposureState.UNDEREXPOSED
-                fP90 > skinToneBand.highlightCeilingLinearP90 * 1.25f -> FaceExposureState.OVERBLOWN
+                fP90 > skinToneBand.highlightCeilingLinearP90 * 1.25f || faceClippedFrac >= 0.35f -> FaceExposureState.OVERBLOWN
                 else -> FaceExposureState.NORMAL
             }
 
-            // Natural luminous skin styling
-            contrast = if (faceState == FaceExposureState.SPLIT_LIT) 10f else 14f
-            clarity = 8f
-            vibrance = 12f
-            saturation = 0f
-            dehaze = 5f
-            shadows = when (faceState) {
-                FaceExposureState.SPLIT_LIT -> 48f
-                FaceExposureState.UNDEREXPOSED -> 34f
-                else -> 22f
-            }
+            // Determine whether recovering the face directly is color-safe.
+            // Unclipped HDR float skin (e.g. +1.8 EV RAW) preserves channel ratios and recovers cleanly.
+            // Crushed shadow skin (>3.6 EV under / noise floor) or hard-clipped 8-bit/sensor skin (>=35% pinned)
+            // shifts hue into muddy gray/green/orange when pushed aggressively — fall back to highlight priority.
+            val tooUnderexposedForFaceLift =
+                fP50 < 0.014f || (faceCrushedFrac >= 0.55f && fP50 < 0.025f) || requiredEvToTarget > 3.6f
+            val tooOverexposedForFacePull =
+                faceClippedFrac >= 0.35f || fP50 >= 2.8f
 
-            // Estimate highlights first from projected skin p90 before closed-loop EV solve
-            val rawEv = log2((targetLinear / max(fP50, 0.015f)).coerceIn(0.18f, 6.0f)).coerceIn(-1.85f, 2.25f)
-            val estP90 = fP90 * 2.0f.pow(rawEv)
-            highlights = when {
-                faceState == FaceExposureState.SPLIT_LIT -> -62f
-                estP90 > skinToneBand.highlightCeilingLinearP90 * 1.05f -> {
-                    val excess = (estP90 - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
-                    -(excess * 105f).coerceIn(22f, 88f)
+            if (tooUnderexposedForFaceLift) {
+                faceRecoveryMode = FaceRecoveryMode.HIGHLIGHT_FALLBACK_UNDEREXPOSED
+                // Highlight-priority fallback: preserve bright frame highlights cleanly without
+                // slamming crushed shadow skin +2.2 EV into noisy muddy green/magenta.
+                exposureEv = log2((0.88f / max(p98, 0.05f)).coerceIn(0.35f, 2.5f)).coerceIn(-0.50f, 0.90f)
+                highlights = -36f
+                shadows = 24f
+                whites = 0f
+                contrast = 10f
+                clarity = 4f
+                vibrance = 6f
+                saturation = 0f
+                dehaze = 2f
+            } else if (tooOverexposedForFacePull) {
+                faceRecoveryMode = FaceRecoveryMode.HIGHLIGHT_FALLBACK_OVEREXPOSED
+                // Highlight-priority fallback: restore global highlight detail smoothly instead of
+                // dragging channel-clipped skin down into flat gray/orange.
+                exposureEv = log2((0.82f / max(p98, 0.25f)).coerceIn(0.25f, 1.0f)).coerceIn(-1.55f, -0.35f)
+                highlights = -68f
+                whites = -22f
+                shadows = 12f
+                contrast = 8f
+                clarity = 4f
+                vibrance = 4f
+                saturation = -4f
+                dehaze = 2f
+            } else {
+                faceRecoveryMode = FaceRecoveryMode.FACE_PRIMARY
+                // Natural luminous skin styling — always expose face FIRST when recoverable
+                contrast = if (faceState == FaceExposureState.SPLIT_LIT) 10f else 14f
+                clarity = 8f
+                vibrance = 12f
+                saturation = 0f
+                dehaze = 5f
+                shadows = when (faceState) {
+                    FaceExposureState.SPLIT_LIT -> 48f
+                    FaceExposureState.UNDEREXPOSED -> 34f
+                    else -> 22f
                 }
-                else -> -16f
-            }
-            whites = if (p98 * 2f.pow(rawEv) < 0.85f) 16f else 4f
 
-            // Closed-loop 12-iteration binary search solving exact exposure EV through the real pipeline
-            var loEv = -1.95f
-            var hiEv = 2.25f
-            for (iter in 0 until 12) {
-                val midEv = (loEv + hiEv) * 0.5f
-                val simSkin = simulateToneLuma(
-                    lIn = fP50,
-                    ev = midEv,
-                    blacks = 0f,
-                    shadows = shadows,
-                    highlights = highlights,
-                    whites = whites,
-                    contrast = contrast,
-                )
-                if (simSkin < targetLinear) loEv = midEv else hiEv = midEv
-            }
-            exposureEv = ((loEv + hiEv) * 0.5f).coerceIn(-1.90f, 2.20f)
+                // Estimate highlights first from projected skin p90 before closed-loop EV solve
+                val rawEv = log2((targetLinear / max(fP50, 0.015f)).coerceIn(0.18f, 6.0f)).coerceIn(-1.85f, 2.25f)
+                val estP90 = fP90 * 2.0f.pow(rawEv)
+                highlights = when {
+                    faceState == FaceExposureState.SPLIT_LIT -> -62f
+                    estP90 > skinToneBand.highlightCeilingLinearP90 * 1.05f -> {
+                        val excess = (estP90 - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
+                        -(excess * 105f).coerceIn(22f, 88f)
+                    }
+                    else -> -16f
+                }
+                whites = if (p98 * 2f.pow(rawEv) < 0.85f) 16f else 4f
 
-            // Refine highlights after EV solve using true simulated p90
-            val simP90After = simulateToneLuma(fP90, exposureEv, 0f, shadows, highlights, whites, contrast)
-            if (simP90After > skinToneBand.highlightCeilingLinearP90) {
-                val over = (simP90After - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
-                highlights = (highlights - over * 80f).coerceIn(-92f, -16f)
+                // Closed-loop 12-iteration binary search solving exact exposure EV through the real pipeline
+                var loEv = -1.95f
+                var hiEv = 2.25f
+                for (iter in 0 until 12) {
+                    val midEv = (loEv + hiEv) * 0.5f
+                    val simSkin = simulateToneLuma(
+                        lIn = fP50,
+                        ev = midEv,
+                        blacks = 0f,
+                        shadows = shadows,
+                        highlights = highlights,
+                        whites = whites,
+                        contrast = contrast,
+                    )
+                    if (simSkin < targetLinear) loEv = midEv else hiEv = midEv
+                }
+                exposureEv = ((loEv + hiEv) * 0.5f).coerceIn(-1.90f, 2.20f)
+
+                // Refine highlights after EV solve using true simulated p90
+                val simP90After = simulateToneLuma(fP90, exposureEv, 0f, shadows, highlights, whites, contrast)
+                if (simP90After > skinToneBand.highlightCeilingLinearP90) {
+                    val over = (simP90After - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
+                    highlights = (highlights - over * 80f).coerceIn(-92f, -16f)
+                }
             }
         } else {
             // Scene-aware metering using blended Reinhard log-average key + median
@@ -650,8 +717,16 @@ object AutoEditEngine {
         val roundedEv = (exposureEv * 20f).toInt() / 20f
         val diagnosis = buildString {
             if (faceDetected && skinToneBand != null) {
-                append("${faceState.label} (${skinToneBand.label} skin)")
-                if (darkAnchorFound) append(" • Dark anchored")
+                when (faceRecoveryMode) {
+                    FaceRecoveryMode.HIGHLIGHT_FALLBACK_UNDEREXPOSED ->
+                        append("Face too dark (${skinToneBand.label} skin) • Highlight priority")
+                    FaceRecoveryMode.HIGHLIGHT_FALLBACK_OVEREXPOSED ->
+                        append("Face clipped (${skinToneBand.label} skin) • Highlight priority")
+                    else -> {
+                        append("${faceState.label} (${skinToneBand.label} skin)")
+                        if (darkAnchorFound) append(" • Dark anchored")
+                    }
+                }
                 append(" • ${if (roundedEv >= 0) "+" else ""}${"%.2f".format(roundedEv)} EV")
             } else {
                 append(sceneType.label)
@@ -678,6 +753,7 @@ object AutoEditEngine {
             darkAnchorFound = darkAnchorFound,
             projectedSkinSrgb = projectedSkinSrgb,
             diagnosis = diagnosis,
+            faceRecoveryMode = faceRecoveryMode,
         )
     }
 

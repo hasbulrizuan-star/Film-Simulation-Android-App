@@ -361,6 +361,105 @@ class PhotographyTheoryLabTest {
         assertEquals(-40f, s100.highlights, 1e-4f)
     }
 
+    @Test
+    fun `white cat in front of saturated blue or red wall never turns orange or cyan`() {
+        val w = 100; val h = 100
+
+        // Case 1: Pure white cat (~6% of frame) in front of a massive saturated blue wall (~94%)
+        val blueWallCat = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val isCat = hypot(x - 50f, y - 56f) < 14f // ~6.1% of frame
+                if (isCat) {
+                    blueWallCat[p] = 0.68f; blueWallCat[p + 1] = 0.68f; blueWallCat[p + 2] = 0.69f
+                } else {
+                    blueWallCat[p] = 0.08f; blueWallCat[p + 1] = 0.22f; blueWallCat[p + 2] = 0.62f
+                }
+            }
+        }
+        val wb1 = AutoWbEngine.analyzeLinear(blueWallCat, w, h)
+        assertTrue(
+            "White cat on blue wall must NOT turn orange! got warmth=${wb1.warmth}, tint=${wb1.tint} (${wb1.diagnosis})",
+            abs(wb1.warmth) <= 6f && abs(wb1.tint) <= 6f,
+        )
+
+        // Case 2: White cat with subtle cool ambient blue bounce (chroma ~0.21) on saturated blue wall
+        val bouncedCat = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val isCat = hypot(x - 50f, y - 56f) < 14f
+                if (isCat) {
+                    bouncedCat[p] = 0.52f; bouncedCat[p + 1] = 0.57f; bouncedCat[p + 2] = 0.66f
+                } else {
+                    bouncedCat[p] = 0.07f; bouncedCat[p + 1] = 0.20f; bouncedCat[p + 2] = 0.60f
+                }
+            }
+        }
+        val wb2 = AutoWbEngine.analyzeLinear(bouncedCat, w, h)
+        assertTrue(
+            "Cool-bounced white cat on blue wall must stay restrained (never +60 orange), got warmth=${wb2.warmth}, tint=${wb2.tint} (${wb2.diagnosis})",
+            wb2.warmth in -5f..22f && abs(wb2.tint) <= 16f,
+        )
+
+        // Case 3: Pure white cat in front of a massive warm red/orange wall
+        val redWallCat = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val isCat = hypot(x - 50f, y - 56f) < 14f
+                if (isCat) {
+                    redWallCat[p] = 0.68f; redWallCat[p + 1] = 0.67f; redWallCat[p + 2] = 0.66f
+                } else {
+                    redWallCat[p] = 0.62f; redWallCat[p + 1] = 0.16f; redWallCat[p + 2] = 0.08f
+                }
+            }
+        }
+        val wb3 = AutoWbEngine.analyzeLinear(redWallCat, w, h)
+        assertTrue(
+            "White cat on red wall must NOT turn cyan! got warmth=${wb3.warmth}, tint=${wb3.tint} (${wb3.diagnosis})",
+            abs(wb3.warmth) <= 6f && abs(wb3.tint) <= 6f,
+        )
+    }
+
+    @Test
+    fun `severely crushed or hard-clipped face falls back to highlight priority instead of weird skin tones`() {
+        val w = 80; val h = 80
+
+        // 1. Severely underexposed crushed face (~-4.5 EV) with bright window highlight
+        val crushed = makePortrait(w, h, r = 0.018f, g = 0.0115f, b = 0.0082f, bg = 0.02f, hair = 0.004f)
+        // Bright window patch along top border
+        for (y in 0 until 12) for (x in 0 until 32) {
+            val p = (y * w + x) * 3
+            crushed[p] = 0.92f; crushed[p + 1] = 0.92f; crushed[p + 2] = 0.95f
+        }
+        val crushedAe = AutoEditEngine.analyzeLinear(crushed, w, h)
+        assertTrue("Face should still be detected", crushedAe.faceDetected)
+        assertEquals(AutoEditEngine.FaceRecoveryMode.HIGHLIGHT_FALLBACK_UNDEREXPOSED, crushedAe.faceRecoveryMode)
+        assertTrue("Should protect window highlights instead of slamming +2.2 EV, got ${crushedAe.exposure}", crushedAe.exposure <= 0.95f)
+        assertTrue("Should apply highlight protection, got ${crushedAe.highlights}", crushedAe.highlights <= -30f)
+
+        // 2. Hard-clipped 8-bit/sensor overexposed face (channels pinned at 1.0 wall)
+        val clipped = makePortrait(w, h, r = 1.0f, g = 0.96f, b = 0.92f, bg = 0.98f, hair = 0.35f)
+        for (y in 20..50) for (x in 26..54) {
+            val p = (y * w + x) * 3
+            clipped[p] = 1.0f
+            clipped[p + 1] = 0.95f
+            clipped[p + 2] = 0.90f
+        }
+        val clippedAe = AutoEditEngine.analyzeLinear(clipped, w, h)
+        assertTrue("Face should still be detected", clippedAe.faceDetected)
+        assertEquals(AutoEditEngine.FaceRecoveryMode.HIGHLIGHT_FALLBACK_OVEREXPOSED, clippedAe.faceRecoveryMode)
+        assertTrue("Should prioritize highlight pullback, got highlights=${clippedAe.highlights}", clippedAe.highlights <= -60f)
+        assertTrue("Should gently restrain saturation to avoid orange-peel clipping, got ${clippedAe.saturation}", clippedAe.saturation <= 0f)
+
+        // 3. Normal recoverable portrait still prioritizes face FIRST
+        val normalFair = makePortrait(w, h, r = 0.56f * 0.5f, g = 0.36f * 0.5f, b = 0.26f * 0.5f, bg = 0.18f, hair = 0.03f)
+        val normalAe = AutoEditEngine.analyzeLinear(normalFair, w, h)
+        assertEquals(AutoEditEngine.FaceRecoveryMode.FACE_PRIMARY, normalAe.faceRecoveryMode)
+    }
+
     private fun makePortrait(
         w: Int,
         h: Int,
