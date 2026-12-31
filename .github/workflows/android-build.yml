@@ -26,12 +26,23 @@ jobs:
           cache: 'gradle'
 
       - name: Restore & verify signing keystore (required for in-place app updates)
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f "debug.keystore.base64" ]; then
-            echo "ERROR: debug.keystore.base64 is missing! Refusing to generate a random key because it would break updating over the installed app." >&2
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Restoring debug.keystore from GitHub Actions secret DEBUG_KEYSTORE_BASE64..."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Restoring debug.keystore from repository file debug.keystore.base64..."
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          else
+            echo "ERROR: Missing signing keystore!" >&2
+            echo "Fix: In GitHub go to Settings -> Secrets and variables -> Actions -> New repository secret," >&2
+            echo "name it DEBUG_KEYSTORE_BASE64, and paste the contents of debug.keystore.base64" >&2
+            echo "(or upload debug.keystore.base64 to the repo root)." >&2
+            echo "Refusing to generate a random key because it would break updating over the installed app." >&2
             exit 1
           fi
-          base64 -d debug.keystore.base64 > debug.keystore
           ACTUAL_SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey \
             | awk -F'SHA256: ' '/SHA256:/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print toupper($2); exit}')
           echo "Keystore SHA-256: $ACTUAL_SHA256"
