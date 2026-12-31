@@ -149,6 +149,15 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
         }
     }
 
+    // SAF File Explorer multi-file picker (supports JPEG/PNG/WebP and RAW .dng/.arw/.cr2/.cr3/.nef/.raf/.rw2/.orf/.pef)
+    val fileExplorerPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            vm.importPhotoUris(uris)
+        }
+    }
+
     // SAF .cube 3D LUT picker
     val lutPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -259,6 +268,8 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                     )
                                 },
+                                onBrowseFiles = { fileExplorerPicker.launch(arrayOf("*/*")) },
+                                onRemovePhoto = vm::removeActivePhoto,
                                 onPickLut = { lutPicker.launch(arrayOf("*/*")) },
                                 onShowBefore = vm::setShowBefore,
                                 onAddMask = vm::addLocalMask,
@@ -318,6 +329,12 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                 },
                                 onApplyRecipe = vm::applyRecipe,
                                 onDeleteRecipe = vm::deleteRecipe,
+                                onBrowseFiles = { fileExplorerPicker.launch(arrayOf("*/*")) },
+                                onPickPhotos = {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
                             )
                         }
                     }

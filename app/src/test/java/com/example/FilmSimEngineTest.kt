@@ -199,4 +199,90 @@ class FilmSimEngineTest {
         assertEquals(0.5f, mid[1], 1e-3f)
         assertEquals(0.5f, mid[2], 1e-3f)
     }
+
+    @Test
+    fun `all non-natural film simulations respond smoothly to strength 0 50 and 100 percent`() {
+        val w = 4
+        val h = 4
+        // Colorful swatch grid covering reds, greens, blues, skin tone, and highlights
+        val base = FloatArray(w * h * 3)
+        val palette = arrayOf(
+            floatArrayOf(0.55f, 0.12f, 0.08f),
+            floatArrayOf(0.10f, 0.45f, 0.15f),
+            floatArrayOf(0.08f, 0.22f, 0.60f),
+            floatArrayOf(0.38f, 0.24f, 0.17f),
+            floatArrayOf(0.75f, 0.58f, 0.12f),
+            floatArrayOf(0.45f, 0.14f, 0.42f),
+            floatArrayOf(0.06f, 0.08f, 0.12f),
+            floatArrayOf(0.82f, 0.78f, 0.74f),
+        )
+        for (i in 0 until w * h) {
+            val c = palette[i % palette.size]
+            base[i * 3] = c[0]
+            base[i * 3 + 1] = c[1]
+            base[i * 3 + 2] = c[2]
+        }
+
+        val natural = base.copyOf()
+        com.example.editor.pipeline.LinearEditProcessor.processLinearBuffer(
+            natural,
+            w,
+            h,
+            EditParams(filmSim = FilmSimProfile.NATURAL, filmSimStrength = 100f),
+        )
+
+        fun meanAbsDiff(a: FloatArray, b: FloatArray): Float {
+            var sum = 0f
+            for (i in a.indices) sum += abs(a[i] - b[i])
+            return sum / a.size
+        }
+
+        fun maxChroma(buf: FloatArray): Float {
+            var maxC = 0f
+            for (i in 0 until w * h) {
+                val r = buf[i * 3]
+                val g = buf[i * 3 + 1]
+                val b = buf[i * 3 + 2]
+                val c = maxOf(r, g, b) - minOf(r, g, b)
+                if (c > maxC) maxC = c
+            }
+            return maxC
+        }
+
+        for (sim in FilmSimProfile.entries.filter { it != FilmSimProfile.NATURAL }) {
+            val s0 = base.copyOf()
+            val s50 = base.copyOf()
+            val s100 = base.copyOf()
+
+            com.example.editor.pipeline.LinearEditProcessor.processLinearBuffer(
+                s0, w, h, EditParams(filmSim = sim, filmSimStrength = 0f),
+            )
+            com.example.editor.pipeline.LinearEditProcessor.processLinearBuffer(
+                s50, w, h, EditParams(filmSim = sim, filmSimStrength = 50f),
+            )
+            com.example.editor.pipeline.LinearEditProcessor.processLinearBuffer(
+                s100, w, h, EditParams(filmSim = sim, filmSimStrength = 100f),
+            )
+
+            // At 0%, output must exactly match Natural (color preserved even for monochrome stocks)
+            val diff0VsNatural = meanAbsDiff(s0, natural)
+            assertTrue(
+                "${sim.name} at 0% should match Natural, diff=$diff0VsNatural",
+                diff0VsNatural < 1e-4f,
+            )
+            if (sim.isMonochrome) {
+                assertTrue("${sim.name} at 0% must preserve color", maxChroma(s0) > 0.3f)
+                assertTrue("${sim.name} at 50% must be partially desaturated", maxChroma(s50) > 0.05f && maxChroma(s50) < maxChroma(s0))
+                assertTrue("${sim.name} at 100% must be monochrome", maxChroma(s100) < 0.04f)
+            }
+
+            // 50% must lie distinctly between 0% and 100%
+            val d0To50 = meanAbsDiff(s0, s50)
+            val d50To100 = meanAbsDiff(s50, s100)
+            val d0To100 = meanAbsDiff(s0, s100)
+            assertTrue("${sim.name} 0->100 diff too small: $d0To100", d0To100 > 0.01f)
+            assertTrue("${sim.name} 0->50 diff too small: $d0To50", d0To50 > 0.004f)
+            assertTrue("${sim.name} 50->100 diff too small: $d50To100", d50To100 > 0.004f)
+        }
+    }
 }

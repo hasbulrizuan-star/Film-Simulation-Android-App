@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,8 +23,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.CheckCircle
@@ -30,6 +35,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.WbAuto
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +92,8 @@ fun BatchScreen(
     onSaveRecipe: () -> Unit,
     onApplyRecipe: (SavedRecipeEntity) -> Unit,
     onDeleteRecipe: (String) -> Unit,
+    onBrowseFiles: () -> Unit,
+    onPickPhotos: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val selCount = state.selectedBatchIds.size
@@ -117,15 +126,23 @@ fun BatchScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(
+                        onClick = onBrowseFiles,
+                        modifier = Modifier.testTag("batch_browse_files_button"),
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = "Add Files from Explorer", tint = AmberPrimary)
+                    }
                     OutlinedButton(
-                        onClick = if (selCount == totalCount) onClearSelection else onSelectAll,
+                        onClick = if (selCount == totalCount && totalCount > 0) onClearSelection else onSelectAll,
+                        enabled = totalCount > 0,
                         contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier.height(48.dp),
                     ) {
-                        Text(if (selCount == totalCount) "Clear" else "All", style = MaterialTheme.typography.labelSmall)
+                        Text(if (selCount == totalCount && totalCount > 0) "Clear" else "All", style = MaterialTheme.typography.labelSmall)
                     }
                     Button(
                         onClick = onOpenExportModal,
+                        enabled = totalCount > 0,
                         colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
                         contentPadding = PaddingValues(horizontal = 12.dp),
                         modifier = Modifier.height(48.dp).testTag("batch_export_modal_button"),
@@ -176,6 +193,7 @@ fun BatchScreen(
             ) {
                 OutlinedButton(
                     onClick = onOpenCopyModal,
+                    enabled = totalCount > 0,
                     modifier = Modifier.weight(1f).height(48.dp).testTag("batch_copy_settings_button"),
                 ) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -184,7 +202,7 @@ fun BatchScreen(
                 }
                 OutlinedButton(
                     onClick = onPaste,
-                    enabled = state.copiedParams != null,
+                    enabled = totalCount > 0 && state.copiedParams != null,
                     modifier = Modifier.weight(1f).height(48.dp).testTag("batch_paste_settings_button"),
                 ) {
                     Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -193,6 +211,7 @@ fun BatchScreen(
                 }
                 OutlinedButton(
                     onClick = onSaveRecipe,
+                    enabled = state.activePhoto != null,
                     modifier = Modifier.weight(1f).height(48.dp).testTag("batch_save_recipe_button"),
                 ) {
                     Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -260,13 +279,63 @@ fun BatchScreen(
             }
         }
 
-        // Multi-Select Batch Photo Grid
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(156.dp),
-            modifier = Modifier.fillMaxSize().padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        // Multi-Select Batch Photo Grid or Empty State
+        if (state.photos.isEmpty()) {
+            @OptIn(ExperimentalLayoutApi::class)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        Icons.Default.FolderOpen,
+                        contentDescription = null,
+                        tint = AmberPrimary,
+                        modifier = Modifier.size(38.dp),
+                    )
+                    Text(
+                        text = "No photos in batch queue",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onBrowseFiles,
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
+                            modifier = Modifier.height(48.dp).testTag("batch_empty_browse_button"),
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Browse Files")
+                        }
+                        OutlinedButton(
+                            onClick = onPickPhotos,
+                            modifier = Modifier.height(48.dp).testTag("batch_empty_pick_button"),
+                        ) {
+                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Photo Picker")
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(156.dp),
+                modifier = Modifier.fillMaxSize().padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             items(state.photos, key = { it.id }) { photo ->
                 val isSelected = photo.id in state.selectedBatchIds
                 val previewPainter = if (LocalInspectionMode.current && photo.drawableResId != null) {
@@ -351,6 +420,7 @@ fun BatchScreen(
                     }
                 }
             }
+        }
         }
     }
 }

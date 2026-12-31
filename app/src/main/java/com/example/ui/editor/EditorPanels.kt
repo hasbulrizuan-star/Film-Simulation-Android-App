@@ -83,10 +83,7 @@ fun FilmSimPanel(
                         .border(1.dp, if (selected) AmberPrimary else ZincBorder, RoundedCornerShape(10.dp))
                         .clickable {
                             onUpdate(true) {
-                                it.copy(
-                                    filmSim = profile,
-                                    blackAndWhite = profile.isMonochrome,
-                                )
+                                it.copy(filmSim = profile)
                             }
                         }
                         .padding(horizontal = 12.dp, vertical = 10.dp)

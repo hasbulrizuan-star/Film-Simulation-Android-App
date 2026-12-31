@@ -244,13 +244,29 @@ object FilmSimLibrary {
             FilmSimProfile.NATURAL -> Unit
         }
 
-        val outR = (r + (nr - r) * s).coerceAtLeast(0f)
-        val outG = (g + (ng - g) * s).coerceAtLeast(0f)
-        val outB = (b + (nb - b) * s).coerceAtLeast(0f)
+        if (s >= 1f - 1e-4f) {
+            return floatArrayOf(nr.coerceAtLeast(0f), ng.coerceAtLeast(0f), nb.coerceAtLeast(0f))
+        }
+
+        // Blend in extended perceptual gamma-2.2 space so 0% -> 50% -> 100% feels visually linear
+        // while preserving HDR linear values above 1.0 for downstream tone curves and shoulder compression.
+        val oPr = r.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+        val oPg = g.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+        val oPb = b.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+        val sPr = nr.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+        val sPg = ng.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+        val sPb = nb.coerceAtLeast(0f).pow(INV_BLEND_GAMMA)
+
+        val outR = (oPr + (sPr - oPr) * s).coerceAtLeast(0f).pow(BLEND_GAMMA)
+        val outG = (oPg + (sPg - oPg) * s).coerceAtLeast(0f).pow(BLEND_GAMMA)
+        val outB = (oPb + (sPb - oPb) * s).coerceAtLeast(0f).pow(BLEND_GAMMA)
         return if (abs(outR - r) + abs(outG - g) + abs(outB - b) < 1e-7f) {
             floatArrayOf(r, g, b)
         } else {
             floatArrayOf(outR, outG, outB)
         }
     }
+
+    private const val BLEND_GAMMA = 2.2f
+    private const val INV_BLEND_GAMMA = 1f / 2.2f
 }

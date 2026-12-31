@@ -2,12 +2,12 @@ package com.example
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import com.example.data.AspectPreset
 import com.example.data.BrushStroke
@@ -198,44 +198,25 @@ class FilmSimCrashRegressionTest {
     fun `MainActivity navigation tabs editor controls masks and modals do not crash`() {
         composeRule.waitForIdle()
 
-        // Exercise Editor tabs & Auto/Mask controls
-        composeRule.onNodeWithTag("auto_edit_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("auto_wb_button").performClick()
-        composeRule.waitForIdle()
+        // Empty initial state: file explorer and photo picker buttons are shown, photo actions disabled
+        composeRule.onNodeWithTag("empty_browse_files_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("empty_pick_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("editor_browse_files_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("editor_remove_photo_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("editor_export_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("auto_edit_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("auto_wb_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("editor_copy_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("editor_paste_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("editor_reset_button").assertIsNotEnabled()
 
+        // Exercise all 8 Editor tabs safely with no loaded photo
         for (tab in listOf("light", "color", "detail", "effects", "masks", "optics", "crop", "film")) {
             composeRule.onNodeWithTag("editor_tabs_row")
                 .performScrollToNode(hasTestTag("tab_$tab"))
             composeRule.onNodeWithTag("tab_$tab").performClick()
             composeRule.waitForIdle()
         }
-
-        // Add & delete a local mask
-        composeRule.onNodeWithTag("editor_tabs_row")
-            .performScrollToNode(hasTestTag("tab_masks"))
-        composeRule.onNodeWithTag("tab_masks").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("mask_types_row")
-            .performScrollToNode(hasTestTag("add_mask_sky"))
-        composeRule.onNodeWithTag("add_mask_sky").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("mask_overlay_toggle").performScrollTo().performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("delete_mask_button").performScrollTo().performClick()
-        composeRule.waitForIdle()
-
-        // Copy & Export modals
-        composeRule.onNodeWithTag("editor_copy_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("Cancel").performClick()
-        composeRule.waitForIdle()
-
-        // Undo / Redo / Reset
-        composeRule.onNodeWithTag("editor_undo_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("editor_reset_button").performClick()
-        composeRule.waitForIdle()
 
         // Switch through all 4 top-level destinations (Camera -> Sony Sync -> Batch -> Darkroom)
         composeRule.onNodeWithTag("nav_camera").performClick()
@@ -244,10 +225,13 @@ class FilmSimCrashRegressionTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("nav_batch").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("batch_save_recipe_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("Cancel").performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("batch_empty_browse_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("batch_empty_pick_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("batch_browse_files_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("batch_export_modal_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("batch_copy_settings_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("batch_paste_settings_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("batch_save_recipe_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("nav_editor").performClick()
         composeRule.waitForIdle()
     }

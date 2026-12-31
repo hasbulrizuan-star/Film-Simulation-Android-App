@@ -7,14 +7,12 @@ import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FilmSimApp
-import com.example.R
 import com.example.camera.CameraManualSettings
 import com.example.data.CopyField
 import com.example.data.CopySettingsMask
 import com.example.data.EditParams
 import com.example.data.EditParamsSerializer
 import com.example.data.ExportConfig
-import com.example.data.FilmSimProfile
 import com.example.data.LocalMask
 import com.example.data.MaskType
 import com.example.data.PhotoItem
@@ -119,14 +117,6 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
     private var persistJob: Job? = null
 
     init {
-        val samplePhotos = buildInitialSamples()
-        _uiState.update {
-            it.copy(
-                photos = samplePhotos,
-                activePhotoId = samplePhotos.first().id,
-            )
-        }
-        selectPhoto(samplePhotos.first().id)
         refreshUsbCameras()
         // Automatically bring Sony-imported full-res files into the filmstrip
         viewModelScope.launch {
@@ -135,89 +125,6 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-
-    private fun buildInitialSamples(): List<PhotoItem> = listOf(
-        PhotoItem(
-            id = "sample_portrait",
-            displayName = "DSC04128.ARW",
-            drawableResId = R.drawable.img_sample_portrait_1798683829959,
-            isRaw = true,
-            rawFormat = "ARW 14-bit",
-            cameraModel = "Sony ILCE-6400",
-            iso = 400,
-            shutterSpeed = "1/500s",
-            aperture = "f/1.8",
-            focalLength = "35mm",
-            widthPx = 6000,
-            heightPx = 4000,
-            statusBadge = "RAW",
-            editParams = EditParams(
-                filmSim = FilmSimProfile.PORTRA_400,
-                filmSimStrength = 75f,
-            ),
-        ),
-        PhotoItem(
-            id = "sample_landscape",
-            displayName = "DSC04139.ARW",
-            drawableResId = R.drawable.img_sample_landscape_1798683830834,
-            isRaw = true,
-            rawFormat = "ARW 14-bit",
-            cameraModel = "Sony ILCE-6400",
-            iso = 100,
-            shutterSpeed = "1/320s",
-            aperture = "f/8.0",
-            focalLength = "18mm",
-            widthPx = 6000,
-            heightPx = 4000,
-            statusBadge = "RAW",
-            editParams = EditParams(
-                filmSim = FilmSimProfile.CLASSIC_CHROME,
-                filmSimStrength = 60f,
-            ),
-        ),
-        PhotoItem(
-            id = "sample_night",
-            displayName = "DSC04162.ARW",
-            drawableResId = R.drawable.img_sample_night_1798683831279,
-            isRaw = true,
-            rawFormat = "ARW 14-bit",
-            cameraModel = "Sony ILCE-6400",
-            iso = 3200,
-            shutterSpeed = "1/60s",
-            aperture = "f/1.8",
-            focalLength = "35mm",
-            widthPx = 6000,
-            heightPx = 4000,
-            statusBadge = "HIGH ISO",
-            editParams = EditParams(
-                filmSim = FilmSimProfile.CINESTILL_800T,
-                filmSimStrength = 80f,
-                halation = 38f,
-                pureDenoise = 35f,
-                pureDetail = 22f,
-            ),
-        ),
-        PhotoItem(
-            id = "sample_architecture",
-            displayName = "DSC04185.DNG",
-            drawableResId = R.drawable.img_sample_architecture_1798683831778,
-            isRaw = true,
-            rawFormat = "DNG 12-bit",
-            cameraModel = "FilmSim Cam2",
-            iso = 125,
-            shutterSpeed = "1/1000s",
-            aperture = "f/2.2",
-            focalLength = "24mm",
-            widthPx = 4032,
-            heightPx = 3024,
-            statusBadge = "DNG",
-            editParams = EditParams(
-                filmSim = FilmSimProfile.ACROS_100_II,
-                filmSimStrength = 100f,
-                blackAndWhite = true,
-            ),
-        ),
-    )
 
     fun selectPhoto(photoId: String) {
         _uiState.update {
@@ -602,31 +509,114 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Import photo from Photo Picker / SAF / .cube LUT / Camera2 / Sony Sync
-    fun importPhotoUri(uri: Uri) {
+    // Import photo(s) from Photo Picker / SAF File Explorer / .cube LUT / Camera2 / Sony Sync
+    fun importPhotoUri(uri: Uri) = importPhotoUris(listOf(uri))
+
+    fun importPhotoUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
-            val displayName = withContext(Dispatchers.IO) {
-                SafeBitmapDecoder.queryDisplayName(
-                    app,
-                    uri,
-                    "PICKED_${System.currentTimeMillis() % 10000}.JPG",
+            val supportedExts = setOf(
+                "jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "tif", "tiff",
+                "dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef",
+            )
+            val rawExts = setOf("dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef")
+            val added = ArrayList<PhotoItem>()
+            var skipped = 0
+
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    runCatching {
+                        app.contentResolver.takePersistableUriPermission(
+                            uri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                    val displayName = SafeBitmapDecoder.queryDisplayName(
+                        app,
+                        uri,
+                        "FILE_${System.currentTimeMillis() % 10000}.JPG",
+                    )
+                    val ext = displayName.substringAfterLast('.', "").lowercase()
+                    val mime = runCatching { app.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+                    val isSupported = ext in supportedExts || mime.startsWith("image/")
+                    if (!isSupported) {
+                        skipped++
+                        continue
+                    }
+                    val isRaw = ext in rawExts
+                    added += PhotoItem(
+                        id = "uri_${UUID.randomUUID()}",
+                        displayName = displayName,
+                        sourceUri = uri.toString(),
+                        isRaw = isRaw,
+                        rawFormat = if (isRaw) ext.uppercase() else ext.uppercase().ifBlank { "IMAGE" },
+                        cameraModel = "Imported",
+                        statusBadge = if (isRaw) "RAW" else "NEW",
+                    )
+                }
+            }
+
+            if (added.isEmpty()) {
+                showToast("No supported photo or RAW files selected")
+                return@launch
+            }
+            _uiState.update { it.copy(photos = added + it.photos) }
+            selectPhoto(added.first().id)
+            val msg = buildString {
+                if (added.size == 1) append("Loaded ${added.first().displayName}")
+                else append("Loaded ${added.size} files")
+                if (skipped > 0) append(" ($skipped unsupported skipped)")
+            }
+            showToast(msg)
+        }
+    }
+
+    fun removeActivePhoto() {
+        val activeId = _uiState.value.activePhoto?.id ?: return
+        removePhoto(activeId)
+    }
+
+    fun removePhoto(photoId: String) {
+        val removed = _uiState.value.photos.find { it.id == photoId } ?: return
+        val wasActive = _uiState.value.activePhotoId == photoId
+        if (wasActive) {
+            renderJob?.cancel()
+            persistJob?.cancel()
+        }
+        decodedCache.remove(photoId)
+
+        var nextActiveId: String? = null
+        _uiState.update { state ->
+            val remaining = state.photos.filterNot { it.id == photoId }
+            val newSelected = state.selectedBatchIds - photoId
+            if (wasActive) {
+                nextActiveId = remaining.firstOrNull()?.id
+                state.copy(
+                    photos = remaining,
+                    activePhotoId = nextActiveId ?: "",
+                    selectedBatchIds = newSelected,
+                    originalBitmap = if (nextActiveId == null) null else state.originalBitmap,
+                    renderedBitmap = if (nextActiveId == null) null else state.renderedBitmap,
+                    histogram = if (nextActiveId == null) LinearEditProcessor.HistogramData() else state.histogram,
+                    renderTimeMs = if (nextActiveId == null) 0L else state.renderTimeMs,
+                    selectedMaskId = null,
+                    showMaskOverlay = false,
+                    showBefore = false,
+                    statusToast = "Removed ${removed.displayName}",
+                )
+            } else {
+                state.copy(
+                    photos = remaining,
+                    selectedBatchIds = newSelected,
+                    statusToast = "Removed ${removed.displayName}",
                 )
             }
-            val id = "uri_${UUID.randomUUID()}"
-            val ext = displayName.substringAfterLast('.', "").lowercase()
-            val isRaw = ext in setOf("dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef")
-            val item = PhotoItem(
-                id = id,
-                displayName = displayName,
-                sourceUri = uri.toString(),
-                isRaw = isRaw,
-                rawFormat = if (isRaw) ext.uppercase() else "JPEG",
-                cameraModel = "Imported",
-                statusBadge = if (isRaw) "RAW" else "NEW",
-            )
-            _uiState.update { it.copy(photos = listOf(item) + it.photos) }
-            selectPhoto(id)
-            showToast("Loaded $displayName into linear buffer")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repository.deletePhotoHistory(photoId) }
+        }
+        if (wasActive && nextActiveId != null) {
+            selectPhoto(nextActiveId)
         }
     }
 

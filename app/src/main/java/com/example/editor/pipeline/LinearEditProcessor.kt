@@ -80,7 +80,8 @@ object LinearEditProcessor {
 
         ctx.ensureActive()
 
-        val hasKotlinOnlyFeatures = abs(params.warmth) > 0.5f || abs(params.tint) > 0.5f ||
+        val hasKotlinOnlyFeatures = params.filmSim != com.example.data.FilmSimProfile.NATURAL ||
+            abs(params.warmth) > 0.5f || abs(params.tint) > 0.5f ||
             abs(params.vibrance) > 0.5f || abs(params.saturation) > 0.5f || params.blackAndWhite ||
             abs(params.clarity) > 0.5f || abs(params.texture) > 0.5f || abs(params.dehaze) > 0.5f ||
             params.filmGrain > 0.5f || params.halation > 0.5f || params.bloom > 0.5f || params.bokeh > 0.5f ||
@@ -406,12 +407,10 @@ object LinearEditProcessor {
                     }
                 }
 
-                // Vibrance (protects saturated colors & warm skin hues) & Saturation & B&W toggle
-                if (params.blackAndWhite || params.filmSim.isMonochrome) {
+                // Vibrance (protects saturated colors & warm skin hues) & Saturation & explicit B&W toggle
+                if (params.blackAndWhite) {
                     val mono = LinearMath.luminance(r, g, b)
-                    if (!params.filmSim.isMonochrome) {
-                        r = mono; g = mono; b = mono
-                    }
+                    r = mono; g = mono; b = mono
                 } else {
                     if (abs(vibNorm) > 0.005f) {
                         val l = LinearMath.luminance(r, g, b)

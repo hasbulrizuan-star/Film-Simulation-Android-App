@@ -8,6 +8,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,19 +32,29 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.WbAuto
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +64,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,6 +99,8 @@ fun EditorScreen(
     onPaste: () -> Unit,
     onOpenExportModal: () -> Unit,
     onPickPhoto: () -> Unit,
+    onBrowseFiles: () -> Unit,
+    onRemovePhoto: () -> Unit,
     onPickLut: () -> Unit,
     onShowBefore: (Boolean) -> Unit,
     onAddMask: (MaskType) -> Unit,
@@ -97,6 +112,7 @@ fun EditorScreen(
 ) {
     val active = state.activePhoto
     val displayBitmap = if (state.showBefore) state.originalBitmap else state.renderedBitmap ?: state.originalBitmap
+    var showRemoveConfirm by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -121,9 +137,13 @@ fun EditorScreen(
                 )
                 Text(
                     text = buildString {
-                        append(active?.rawFormat ?: "LINEAR")
-                        if (active != null) append(" • ISO ${active.iso} • ${active.shutterSpeed}")
-                        if (state.renderTimeMs > 0) append(" • ${state.renderTimeMs}ms")
+                        if (active != null) {
+                            append(active.rawFormat)
+                            append(" • ISO ${active.iso} • ${active.shutterSpeed}")
+                            if (state.renderTimeMs > 0) append(" • ${state.renderTimeMs}ms")
+                        } else {
+                            append("No photo loaded")
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = AmberPrimary,
@@ -131,10 +151,27 @@ fun EditorScreen(
                 )
             }
             IconButton(
+                onClick = onBrowseFiles,
+                modifier = Modifier.testTag("editor_browse_files_button"),
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = "Add Files from Explorer", tint = AmberPrimary)
+            }
+            IconButton(
                 onClick = onPickPhoto,
                 modifier = Modifier.testTag("editor_import_photo_button"),
             ) {
                 Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Import Photo", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            IconButton(
+                onClick = { showRemoveConfirm = true },
+                enabled = active != null,
+                modifier = Modifier.testTag("editor_remove_photo_button"),
+            ) {
+                Icon(
+                    Icons.Default.DeleteOutline,
+                    contentDescription = "Remove Photo",
+                    tint = if (active != null) MaterialTheme.colorScheme.onSurfaceVariant else ZincBorder,
+                )
             }
             IconButton(
                 onClick = onUndo,
@@ -160,9 +197,14 @@ fun EditorScreen(
             }
             IconButton(
                 onClick = onOpenExportModal,
+                enabled = active != null,
                 modifier = Modifier.testTag("editor_export_button"),
             ) {
-                Icon(Icons.Default.FileDownload, contentDescription = "Export Photo", tint = AmberPrimary)
+                Icon(
+                    Icons.Default.FileDownload,
+                    contentDescription = "Export Photo",
+                    tint = if (active != null) AmberPrimary else ZincBorder,
+                )
             }
         }
 
@@ -172,75 +214,132 @@ fun EditorScreen(
                 .fillMaxWidth()
                 .weight(1.0f)
                 .background(ObsidianBlack)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = {
-                            onShowBefore(true)
-                            tryAwaitRelease()
-                            onShowBefore(false)
-                        },
-                    )
-                },
+                .then(
+                    if (active != null) {
+                        Modifier.pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    onShowBefore(true)
+                                    tryAwaitRelease()
+                                    onShowBefore(false)
+                                },
+                            )
+                        }
+                    } else Modifier,
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            if (displayBitmap != null && !displayBitmap.isRecycled) {
-                Image(
-                    bitmap = displayBitmap.asImageBitmap(),
-                    contentDescription = active?.displayName ?: "Edited photo preview",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(6.dp),
-                )
+            if (active == null) {
+                @OptIn(ExperimentalLayoutApi::class)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                ) {
+                    Icon(
+                        Icons.Default.FolderOpen,
+                        contentDescription = null,
+                        tint = AmberPrimary,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = "Open a photo or RAW file to start editing",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "JPEG, PNG, WebP, DNG, ARW, CR2, CR3, NEF, RAF, RW2, ORF, PEF",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onBrowseFiles,
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
+                            modifier = Modifier.height(48.dp).testTag("empty_browse_files_button"),
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Browse Files")
+                        }
+                        OutlinedButton(
+                            onClick = onPickPhoto,
+                            modifier = Modifier.height(48.dp).testTag("empty_pick_photo_button"),
+                        ) {
+                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Photo Picker")
+                        }
+                    }
+                }
             } else {
-                CircularProgressIndicator(color = AmberPrimary, modifier = Modifier.size(32.dp))
-            }
+                if (displayBitmap != null && !displayBitmap.isRecycled) {
+                    Image(
+                        bitmap = displayBitmap.asImageBitmap(),
+                        contentDescription = active.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(6.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(color = AmberPrimary, modifier = Modifier.size(32.dp))
+                }
 
-            // Live RGB + Luma Histogram overlay
-            LiveRgbHistogram(
-                data = state.histogram,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(10.dp)
-                    .width(108.dp)
-                    .height(52.dp),
-            )
-
-            // Before / After or Film Sim Badge
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (state.showBefore) AmberPrimary else Color(0xB309090B))
-                    .border(1.dp, if (state.showBefore) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = if (state.showBefore) "BEFORE (RAW)" else (active?.editParams?.filmSim?.shortName ?: "STD"),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (state.showBefore) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
+                // Live RGB + Luma Histogram overlay
+                LiveRgbHistogram(
+                    data = state.histogram,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .width(108.dp)
+                        .height(52.dp),
                 )
-            }
 
-            // Auto Edit / Auto WB diagnosis pill
-            val diag = active?.autoDiagnosis ?: active?.autoWbDiagnosis
-            if (diag != null && !state.showBefore) {
+                // Before / After or Film Sim Badge
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xD9111114))
-                        .border(1.dp, AmberPrimary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (state.showBefore) AmberPrimary else Color(0xB309090B))
+                        .border(1.dp, if (state.showBefore) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = diag,
+                        text = if (state.showBefore) "BEFORE (RAW)" else active.editParams.filmSim.shortName,
                         style = MaterialTheme.typography.labelSmall,
-                        color = AmberOnContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.showBefore) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
                     )
+                }
+
+                // Auto Edit / Auto WB diagnosis pill
+                val diag = active.autoDiagnosis ?: active.autoWbDiagnosis
+                if (diag != null && !state.showBefore) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 8.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xD9111114))
+                            .border(1.dp, AmberPrimary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = diag,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberOnContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -256,6 +355,7 @@ fun EditorScreen(
         ) {
             FilledTonalButton(
                 onClick = onAutoEdit,
+                enabled = active != null,
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = AmberContainer,
                     contentColor = AmberOnContainer,
@@ -269,6 +369,7 @@ fun EditorScreen(
             }
             FilledTonalButton(
                 onClick = onAutoWb,
+                enabled = active != null,
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = ZincSurfaceElevated,
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -282,38 +383,51 @@ fun EditorScreen(
             }
             IconButton(
                 onClick = onOpenCopyModal,
+                enabled = active != null,
                 modifier = Modifier.testTag("editor_copy_button"),
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "Selective Copy Settings", modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = "Selective Copy Settings",
+                    modifier = Modifier.size(18.dp),
+                    tint = if (active != null) MaterialTheme.colorScheme.onSurface else ZincBorder,
+                )
             }
             IconButton(
                 onClick = onPaste,
-                enabled = state.copiedParams != null,
+                enabled = active != null && state.copiedParams != null,
                 modifier = Modifier.testTag("editor_paste_button"),
             ) {
                 Icon(
                     Icons.Default.ContentPaste,
                     contentDescription = "Paste Settings",
                     modifier = Modifier.size(18.dp),
-                    tint = if (state.copiedParams != null) AmberPrimary else ZincBorder,
+                    tint = if (active != null && state.copiedParams != null) AmberPrimary else ZincBorder,
                 )
             }
             IconButton(
                 onClick = onReset,
+                enabled = active != null,
                 modifier = Modifier.testTag("editor_reset_button"),
             ) {
-                Icon(Icons.Default.RestartAlt, contentDescription = "Reset Edits", modifier = Modifier.size(19.dp))
+                Icon(
+                    Icons.Default.RestartAlt,
+                    contentDescription = "Reset Edits",
+                    modifier = Modifier.size(19.dp),
+                    tint = if (active != null) MaterialTheme.colorScheme.onSurface else ZincBorder,
+                )
             }
         }
 
-        // Compact Filmstrip Thumbnail Selector
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ZincSurface)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        // Compact Filmstrip Thumbnail Selector (only when photos exist)
+        if (state.photos.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ZincSurface)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
             items(state.photos, key = { it.id }) { photo ->
                 val isSelected = photo.id == state.activePhotoId
                 val model: Any? = photo.drawableResId ?: photo.sourceUri
@@ -354,6 +468,7 @@ fun EditorScreen(
                 }
             }
         }
+        }
 
         HorizontalDivider(color = ZincBorder)
 
@@ -390,35 +505,65 @@ fun EditorScreen(
             }
         }
 
-        // Scrollable Adjustment Drawer
-        val params = active?.editParams ?: EditParams()
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(226.dp)
-                .background(ZincSurface)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            when (state.activeTab) {
-                EditorTab.FILM -> FilmSimPanel(params, onUpdateParams, onPickLut)
-                EditorTab.LIGHT -> LightTonePanel(params, onUpdateParams)
-                EditorTab.COLOR -> ColorAndHslPanel(params, onUpdateParams, onAutoWb, active?.autoWbDiagnosis)
-                EditorTab.DETAIL -> PureRawDetailPanel(params, state.usedNativeEngine, onUpdateParams)
-                EditorTab.EFFECTS -> EffectsPanel(params, onUpdateParams)
-                EditorTab.MASKS -> MaskPanel(
-                    masks = params.masks,
-                    selectedMaskId = state.selectedMaskId,
-                    showOverlay = state.showMaskOverlay,
-                    onAddMask = onAddMask,
-                    onSelectMask = onSelectMask,
-                    onToggleOverlay = onToggleMaskOverlay,
-                    onUpdateMask = onUpdateMask,
-                    onDeleteMask = onDeleteMask,
-                )
-                EditorTab.OPTICS -> OpticsPanel(params, onUpdateParams)
-                EditorTab.CROP -> CropPanel(params, onUpdateParams)
+        // Scrollable Adjustment Drawer (only shown when a photo is loaded)
+        if (active != null) {
+            val params = active.editParams
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(226.dp)
+                    .background(ZincSurface)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                when (state.activeTab) {
+                    EditorTab.FILM -> FilmSimPanel(params, onUpdateParams, onPickLut)
+                    EditorTab.LIGHT -> LightTonePanel(params, onUpdateParams)
+                    EditorTab.COLOR -> ColorAndHslPanel(params, onUpdateParams, onAutoWb, active.autoWbDiagnosis)
+                    EditorTab.DETAIL -> PureRawDetailPanel(params, state.usedNativeEngine, onUpdateParams)
+                    EditorTab.EFFECTS -> EffectsPanel(params, onUpdateParams)
+                    EditorTab.MASKS -> MaskPanel(
+                        masks = params.masks,
+                        selectedMaskId = state.selectedMaskId,
+                        showOverlay = state.showMaskOverlay,
+                        onAddMask = onAddMask,
+                        onSelectMask = onSelectMask,
+                        onToggleOverlay = onToggleMaskOverlay,
+                        onUpdateMask = onUpdateMask,
+                        onDeleteMask = onDeleteMask,
+                    )
+                    EditorTab.OPTICS -> OpticsPanel(params, onUpdateParams)
+                    EditorTab.CROP -> CropPanel(params, onUpdateParams)
+                }
             }
         }
+    }
+
+    if (showRemoveConfirm && active != null) {
+        AlertDialog(
+            onDismissRequest = { showRemoveConfirm = false },
+            containerColor = ZincSurface,
+            title = { Text("Remove photo?") },
+            text = {
+                Text(
+                    "Remove \"${active.displayName}\" from the FilmSim Pocket library? The original file on your device will not be deleted.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveConfirm = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRemoveConfirm = false
+                        onRemovePhoto()
+                    },
+                    modifier = Modifier.testTag("confirm_remove_photo_button"),
+                ) {
+                    Text("Remove")
+                }
+            },
+        )
     }
 }

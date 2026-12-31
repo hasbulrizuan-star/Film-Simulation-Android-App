@@ -104,6 +104,8 @@ class FilmSimRepository(private val dao: FilmSimDao) {
         )
     }
 
+    suspend fun deletePhotoHistory(photoId: String) = dao.deleteHistory(photoId)
+
     suspend fun saveRecipe(recipe: SavedRecipeEntity) = dao.upsertRecipe(recipe)
     suspend fun deleteRecipe(id: String) = dao.deleteRecipe(id)
 }
