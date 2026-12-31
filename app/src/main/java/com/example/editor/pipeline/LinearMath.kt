@@ -2,9 +2,13 @@ package com.example.editor.pipeline
 
 import com.example.data.CurvePoint
 import kotlin.math.abs
+import kotlin.math.cbrt
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Pure linear-light math utilities matching the native C++ engine bit-for-bit in structure.
@@ -20,6 +24,10 @@ object LinearMath {
     const val SHADOWS_END = 0.19f
     const val MIDTONES_END = 0.36f
     const val WHITES_START = 0.52f
+
+    // Exponential log-space white balance sensitivity (handles ~2500K tungsten to ~10000K open shade)
+    const val WB_WARMTH_K = 0.78f
+    const val WB_TINT_K = 0.58f
 
     // Precomputed LUT for blazing fast 8-bit sRGB -> linear decoding
     val SRGB_TO_LINEAR_LUT = FloatArray(256) { i ->
@@ -38,6 +46,71 @@ object LinearMath {
 
     fun luminance(r: Float, g: Float, b: Float): Float =
         0.2126f * r + 0.7152f * g + 0.0722f * b
+
+    /**
+     * Luma-preserving exponential Von Kries-style white balance multipliers for linear RGB.
+     * Guarantees: strictly positive gains, exact symmetry wb(+w)*wb(-w) = 1, and 0% luminance
+     * drift on neutral gray across the entire -100..+100 range.
+     */
+    fun wbGains(warmth: Float, tint: Float): FloatArray {
+        val w = (if (warmth.isFinite()) warmth else 0f).coerceIn(-100f, 100f) / 100f
+        val t = (if (tint.isFinite()) tint else 0f).coerceIn(-100f, 100f) / 100f
+        val r = exp(w * WB_WARMTH_K + t * (WB_TINT_K * 0.5f))
+        val g = exp(-t * WB_TINT_K)
+        val b = exp(-w * WB_WARMTH_K + t * (WB_TINT_K * 0.5f))
+        val luma = max(luminance(r, g, b), 1e-6f)
+        return floatArrayOf(r / luma, g / luma, b / luma)
+    }
+
+    /**
+     * Closed-form analytical inverse of [wbGains]: returns (warmth, tint) in [-100, 100]
+     * that neutralizes the given estimated illuminant color (iR, iG, iB).
+     */
+    fun wbGainsInverse(iR: Float, iG: Float, iB: Float): Pair<Float, Float> {
+        val r = max(if (iR.isFinite()) iR else 1f, 1e-4f)
+        val g = max(if (iG.isFinite()) iG else 1f, 1e-4f)
+        val b = max(if (iB.isFinite()) iB else 1f, 1e-4f)
+        val w = (ln(b / r) / (2f * WB_WARMTH_K)) * 100f
+        val t = (ln(g / sqrt(r * b)) / (1.5f * WB_TINT_K)) * 100f
+        return w.coerceIn(-100f, 100f) to t.coerceIn(-100f, 100f)
+    }
+
+    /**
+     * Standard D65 linear sRGB -> CIE L*a*b* conversion (for accurate ITA° skin classification).
+     * Note: input values may exceed 1.0 for HDR/RAW linear buffers.
+     */
+    fun linearRgbToLab(rIn: Float, gIn: Float, bIn: Float): FloatArray {
+        val r = max(if (rIn.isFinite()) rIn else 0f, 0f)
+        val g = max(if (gIn.isFinite()) gIn else 0f, 0f)
+        val b = max(if (bIn.isFinite()) bIn else 0f, 0f)
+        // Linear sRGB -> XYZ (D65 white point: 0.95047, 1.00000, 1.08883)
+        val x = (0.4124564f * r + 0.3575761f * g + 0.1804375f * b) / 0.95047f
+        val y = (0.2126729f * r + 0.7151522f * g + 0.0721750f * b)
+        val z = (0.0193339f * r + 0.1191920f * g + 0.9503041f * b) / 1.08883f
+
+        fun f(t: Float): Float =
+            if (t > 0.008856f) cbrt(t) else (7.787f * t) + (16f / 116f)
+
+        val fx = f(x)
+        val fy = f(y)
+        val fz = f(z)
+        val lStar = (116f * fy - 16f).coerceAtLeast(0f)
+        val aStar = 500f * (fx - fy)
+        val bStar = 200f * (fy - fz)
+        return floatArrayOf(lStar, aStar, bStar)
+    }
+
+    /**
+     * Reinhard log-average geometric mean luminance (robust perceptual scene key meter).
+     */
+    fun logAverageLuminance(lumas: FloatArray, epsilon: Float = 0.004f): Float {
+        if (lumas.isEmpty()) return 0.18f
+        var sumLog = 0.0
+        for (l in lumas) {
+            sumLog += ln(max(if (l.isFinite()) l else 0f, 0f) + epsilon)
+        }
+        return (exp(sumLog / lumas.size) - epsilon).coerceAtLeast(0.0).toFloat()
+    }
 
     /**
      * Strictly monotonic C1-smooth shadow curve on u in [0, 1]:

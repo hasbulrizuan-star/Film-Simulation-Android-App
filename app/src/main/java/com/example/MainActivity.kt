@@ -1,5 +1,8 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -7,6 +10,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -115,12 +120,32 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
         }
     }
 
+    val context = LocalContext.current
+    var pendingForegroundAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        pendingForegroundAction?.invoke()
+        pendingForegroundAction = null
+    }
+    fun runWithNotificationPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingForegroundAction = action
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            action()
+        }
+    }
+
     // Zero-permission Android Photo Picker
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
         if (uri != null) {
-            vm.importPhotoUri(uri, "PICKED_${System.currentTimeMillis() % 10000}.JPG")
+            vm.importPhotoUri(uri)
         }
     }
 
@@ -129,7 +154,7 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            vm.importCubeLut(uri, uri.lastPathSegment ?: "custom.cube")
+            vm.importCubeLut(uri)
         }
     }
 
@@ -248,6 +273,7 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                             CameraScreen(
                                 settings = state.cameraSettings,
                                 onUpdateSettings = vm::updateCameraSettings,
+                                onPhotoCaptured = { uri, isRaw, name -> vm.importCapturedPhoto(uri, isRaw, name) },
                                 onStatusToast = vm::showToast,
                             )
                         }
@@ -259,7 +285,11 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                 onDiscoverWifi = vm::discoverSonyWifi,
                                 onRefreshUsb = vm::refreshUsbCameras,
                                 onPickSafFolder = { folderPicker.launch(null) },
-                                onStartImport = vm::startSonyBackgroundImport,
+                                onStartWifiImport = { runWithNotificationPermission { vm.startSonyWifiImport() } },
+                                onStartSafImport = { runWithNotificationPermission { vm.startSonySafImport() } },
+                                onImportUsbCamera = { deviceName ->
+                                    runWithNotificationPermission { vm.importFromUsbCamera(deviceName) }
+                                },
                                 onCancelImport = vm::cancelSonyImport,
                             )
                         }
@@ -314,8 +344,10 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
             photoCount = count,
             onDismiss = { showExportModal = false },
             onStartExport = { cfg ->
-                vm.startBatchExport(cfg, onlySelected = state.selectedBatchIds.isNotEmpty())
                 showExportModal = false
+                runWithNotificationPermission {
+                    vm.startBatchExport(cfg, onlySelected = state.selectedBatchIds.isNotEmpty())
+                }
             },
         )
     }

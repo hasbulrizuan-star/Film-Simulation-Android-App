@@ -4,14 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URL
 
 data class SonyRemoteMediaItem(
@@ -26,24 +29,40 @@ data class SonyRemoteMediaItem(
 
 /**
  * Sony a6400 Wi-Fi SSDP / UPnP ContentDirectory:1 SOAP client.
- * Binds sockets directly to the camera's local Wi-Fi Network via ConnectivityManager
- * so transfers work even when the camera hotspot provides zero internet connectivity.
- * Always pulls FULL-RESOLUTION originals (never low-res preview thumbnails).
+ * Prefers unvalidated (no-internet) Wi-Fi networks, acquires WifiManager.MulticastLock
+ * during SSDP discovery, and streams FULL-RESOLUTION originals directly to OutputStream.
  */
 class SonySsdpClient(private val context: Context) {
-    private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+    private val appContext = context.applicationContext
+    private val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
+    private val wifiManager = appContext.getSystemService(WifiManager::class.java)
 
     @Suppress("DEPRECATION")
     fun findCameraWifiNetwork(): Network? {
         val cm = connectivityManager ?: return null
-        return cm.allNetworks.firstOrNull { net ->
+        val networks = runCatching { cm.allNetworks }.getOrDefault(emptyArray())
+        // Prefer a Wi-Fi network without validated internet (typical Sony camera hotspot)
+        val unvalidatedWifi = networks.firstOrNull { net ->
+            val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        if (unvalidatedWifi != null) return unvalidatedWifi
+        return networks.firstOrNull { net ->
             val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         }
     }
 
     suspend fun discoverContentDirectoryUrl(timeoutMs: Int = 2500): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        val multicastLock = runCatching {
+            wifiManager?.createMulticastLock("FilmSimPocket:SSDP")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
+        try {
             val wifiNet = findCameraWifiNetwork()
             val searchPayload = buildString {
                 append("M-SEARCH * HTTP/1.1\r\n")
@@ -54,7 +73,7 @@ class SonySsdpClient(private val context: Context) {
             }.toByteArray()
 
             DatagramSocket().use { socket ->
-                wifiNet?.bindSocket(socket)
+                wifiNet?.let { runCatching { it.bindSocket(socket) } }
                 socket.soTimeout = timeoutMs
                 val group = InetAddress.getByName("239.255.255.250")
                 socket.send(DatagramPacket(searchPayload, searchPayload.size, group, 1900))
@@ -64,15 +83,24 @@ class SonySsdpClient(private val context: Context) {
                 val response = String(packet.data, 0, packet.length)
                 val locationLine = response.lines().firstOrNull {
                     it.startsWith("LOCATION:", ignoreCase = true)
-                } ?: error("No UPnP LOCATION header from camera")
-                locationLine.substringAfter(":").trim()
+                } ?: return@withContext Result.failure(IllegalStateException("No UPnP LOCATION header from camera"))
+                Result.success(locationLine.substringAfter(":").trim())
+            }
+        } catch (_: SocketTimeoutException) {
+            Result.failure(IllegalStateException("Timed out waiting for Sony camera SSDP reply"))
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            runCatching {
+                if (multicastLock?.isHeld == true) multicastLock.release()
             }
         }
     }
 
     suspend fun browseFullResMedia(controlUrl: String): Result<List<SonyRemoteMediaItem>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            var conn: HttpURLConnection? = null
+            try {
                 val wifiNet = findCameraWifiNetwork()
                 val soapBody = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -88,7 +116,7 @@ class SonySsdpClient(private val context: Context) {
   </s:Body>
 </s:Envelope>"""
                 val url = URL(controlUrl)
-                val conn = (wifiNet?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+                conn = (wifiNet?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 4000
                 conn.readTimeout = 6000
@@ -97,9 +125,16 @@ class SonySsdpClient(private val context: Context) {
                 conn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\"")
                 conn.outputStream.use { it.write(soapBody.toByteArray()) }
 
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    return@withContext Result.failure(IllegalStateException("Camera returned HTTP $code"))
+                }
                 val xml = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                conn.disconnect()
-                parseDidlOriginalItems(xml)
+                Result.success(parseDidlOriginalItems(xml))
+            } catch (t: Throwable) {
+                Result.failure(t)
+            } finally {
+                runCatching { conn?.disconnect() }
             }
         }
 
@@ -115,7 +150,7 @@ class SonySsdpClient(private val context: Context) {
             val body = match.groupValues[2]
             val title = titleRegex.find(body)?.groupValues?.get(1) ?: "DSC_$id"
             val date = dateRegex.find(body)?.groupValues?.get(1) ?: ""
-            // Prefer FULL-RESOLUTION original resource (largest byte size / never LRJ/TN thumbnail)
+            // Prefer FULL-RESOLUTION original resource (largest byte size / never LRG_TN/SM_TN thumbnail)
             val resources = resRegex.findAll(body).toList()
             val best = resources
                 .filterNot { it.groupValues[1].contains("LRG_TN", true) || it.groupValues[1].contains("SM_TN", true) }
@@ -140,17 +175,37 @@ class SonySsdpClient(private val context: Context) {
         return items
     }
 
-    suspend fun downloadFullResOriginal(item: SonyRemoteMediaItem): Result<ByteArray> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val wifiNet = findCameraWifiNetwork()
-                val url = URL(item.originalUrl)
-                val conn = (wifiNet?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
-                conn.connectTimeout = 5000
-                conn.readTimeout = 20000
-                val bytes = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                bytes
+    suspend fun downloadFullResOriginalToStream(
+        item: SonyRemoteMediaItem,
+        output: OutputStream,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val wifiNet = findCameraWifiNetwork()
+            val url = URL(item.originalUrl)
+            conn = (wifiNet?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 25000
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return@withContext Result.failure(IllegalStateException("HTTP $code downloading ${item.title}"))
             }
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            conn.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    total += read
+                }
+            }
+            output.flush()
+            Result.success(total)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            runCatching { conn?.disconnect() }
         }
+    }
 }

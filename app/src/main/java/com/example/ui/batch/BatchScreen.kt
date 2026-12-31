@@ -39,6 +39,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -212,7 +213,10 @@ fun BatchScreen(
                             "Cancel",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.clickable(onClick = onCancelExport).padding(4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onCancelExport)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                         )
                     }
                     LinearProgressIndicator(
@@ -337,10 +341,11 @@ fun BatchScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AmberPrimary,
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(AmberContainer)
                                     .clickable { onOpenInEditor(photo.id) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                         }
                     }

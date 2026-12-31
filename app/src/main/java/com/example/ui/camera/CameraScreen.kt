@@ -3,6 +3,7 @@ package com.example.ui.camera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.net.Uri
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,13 +17,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -41,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +61,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.camera.BurstPlanner
 import com.example.camera.Camera2Controller
 import com.example.camera.CameraManualSettings
@@ -81,14 +84,19 @@ import kotlin.math.abs
 fun CameraScreen(
     settings: CameraManualSettings,
     onUpdateSettings: ((CameraManualSettings) -> CameraManualSettings) -> Unit,
+    onPhotoCaptured: (Uri, Boolean, String) -> Unit,
     onStatusToast: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember { Camera2Controller(context) }
     val horizonAngle by controller.horizonAngleDeg.collectAsState()
     val statusText by controller.statusText.collectAsState()
     val supportsRaw by controller.supportsRaw.collectAsState()
+    val latestSettings by rememberUpdatedState(settings)
+    val latestOnCaptured by rememberUpdatedState(onPhotoCaptured)
+    val latestOnToast by rememberUpdatedState(onStatusToast)
 
     var hasCameraPerm by remember {
         mutableStateOf(
@@ -97,15 +105,40 @@ fun CameraScreen(
     }
     var activeDial by remember { mutableStateOf("ISO") }
     var tapPoint by remember { mutableStateOf<Offset?>(null) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCameraPerm = granted
     }
 
-    // Immediately release Camera2 hardware whenever leaving this screen to save battery
-    DisposableEffect(Unit) {
+    LaunchedEffect(controller) {
+        controller.onPhotoCaptured = { uri, isRaw, name ->
+            latestOnCaptured(uri, isRaw, name)
+            latestOnToast("Saved ${if (isRaw) "RAW " else ""}$name to DCIM/FilmSim")
+        }
+    }
+
+    // Immediately release Camera2 hardware whenever leaving this screen or backgrounding the app
+    DisposableEffect(lifecycleOwner, hasCameraPerm) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    controller.startHorizonSensor()
+                    val tv = textureViewRef
+                    if (hasCameraPerm && tv != null && tv.isAvailable) {
+                        controller.openCamera(tv, latestSettings)
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> controller.closeCamera()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         controller.startHorizonSensor()
-        onDispose { controller.closeCamera() }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            controller.closeCamera()
+        }
     }
 
     LaunchedEffect(settings) {
@@ -138,6 +171,7 @@ fun CameraScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (sel) AmberPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (sel) AmberContainer else Color.Transparent)
                             .border(1.dp, if (sel) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
@@ -172,15 +206,17 @@ fun CameraScreen(
                 .background(ObsidianBlack)
                 .pointerInput(Unit) {
                     detectTransformGestures { _, _, zoom, _ ->
-                        if (zoom != 1f) {
+                        if (zoom.isFinite() && zoom != 1f) {
                             onUpdateSettings { it.copy(zoomRatio = (it.zoomRatio * zoom).coerceIn(1f, 8f)) }
                         }
                     }
                 }
                 .pointerInput(Unit) {
                     detectTapGestures { offset ->
-                        tapPoint = offset
-                        controller.tapToFocus(offset.x / size.width, offset.y / size.height)
+                        if (size.width > 0 && size.height > 0) {
+                            tapPoint = offset
+                            controller.tapToFocus(offset.x / size.width, offset.y / size.height)
+                        }
                     }
                 },
         ) {
@@ -188,9 +224,10 @@ fun CameraScreen(
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).apply {
+                            textureViewRef = this
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    controller.openCamera(this@apply, settings)
+                                    controller.openCamera(this@apply, latestSettings)
                                 }
 
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
@@ -341,6 +378,7 @@ fun CameraScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (sel) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(if (sel) AmberPrimary else ZincSurfaceElevated)
                                     .clickable { onUpdateSettings { it.copy(burstCount = count) } }
@@ -411,6 +449,7 @@ fun CameraScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = AmberPrimary,
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(8.dp))
                         .background(ZincSurfaceElevated)
                         .clickable {
@@ -430,8 +469,11 @@ fun CameraScreen(
                         .clip(CircleShape)
                         .background(AmberPrimary)
                         .clickable {
-                            controller.captureShutter()
-                            onStatusToast("Shutter: ${burstPlan.size}f ${settings.compMode.label} (${settings.captureFormat.label})")
+                            if (!hasCameraPerm) {
+                                permLauncher.launch(Manifest.permission.CAMERA)
+                            } else {
+                                controller.captureShutter()
+                            }
                         }
                         .testTag("camera_shutter_button"),
                 )
@@ -440,6 +482,7 @@ fun CameraScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (settings.focusPeaking) AmberPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (settings.focusPeaking) AmberContainer else ZincSurfaceElevated)
                         .clickable { onUpdateSettings { it.copy(focusPeaking = !it.focusPeaking) } }
@@ -459,6 +502,7 @@ private fun ManualPill(
 ) {
     Column(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected) AmberContainer else ZincSurfaceElevated)
             .border(1.dp, if (selected) AmberPrimary else ZincBorder, RoundedCornerShape(8.dp))

@@ -103,7 +103,7 @@ fun DarkroomSlider(
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(40.dp)
                 .testTag(testTag),
         )
     }
@@ -175,6 +175,8 @@ fun ToneCurveEditor(
     modifier: Modifier = Modifier,
 ) {
     var draggingIndex by remember { mutableIntStateOf(-1) }
+    val currentPoints by androidx.compose.runtime.rememberUpdatedState(points)
+    val currentOnChange by androidx.compose.runtime.rememberUpdatedState(onPointsChanged)
     val lut = remember(points) { LinearMath.buildCurveLut(points, 64) }
 
     Box(
@@ -184,32 +186,41 @@ fun ToneCurveEditor(
             .clip(RoundedCornerShape(10.dp))
             .background(ZincSurfaceElevated)
             .border(1.dp, ZincBorder, RoundedCornerShape(10.dp))
-            .pointerInput(points) {
+            .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { offset ->
+                        val pts = currentPoints
+                        if (pts.isEmpty() || size.width <= 0 || size.height <= 0) {
+                            draggingIndex = -1
+                            return@detectDragGestures
+                        }
                         val nx = (offset.x / size.width).coerceIn(0f, 1f)
                         val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
-                        draggingIndex = points.indices.minByOrNull { i ->
-                            hypot(points[i].x - nx, points[i].y - ny)
+                        draggingIndex = pts.indices.minByOrNull { i ->
+                            hypot(pts[i].x - nx, pts[i].y - ny)
                         } ?: -1
                     },
                     onDragEnd = { draggingIndex = -1 },
                     onDragCancel = { draggingIndex = -1 },
                     onDrag = { change, _ ->
                         change.consume()
+                        val pts = currentPoints
                         val idx = draggingIndex
-                        if (idx in points.indices) {
+                        if (idx in pts.indices && size.width > 0 && size.height > 0) {
                             val nx = (change.position.x / size.width).coerceIn(0f, 1f)
                             val ny = (1f - change.position.y / size.height).coerceIn(0f, 1f)
                             val lockedX = when (idx) {
                                 0 -> 0f
-                                points.lastIndex -> 1f
-                                else -> nx.coerceIn(points[idx - 1].x + 0.04f, points[idx + 1].x - 0.04f)
+                                pts.lastIndex -> 1f
+                                else -> nx.coerceIn(
+                                    (pts[idx - 1].x + 0.04f).coerceAtMost(0.95f),
+                                    (pts[idx + 1].x - 0.04f).coerceAtLeast(0.05f),
+                                )
                             }
-                            val updated = points.toMutableList().apply {
+                            val updated = pts.toMutableList().apply {
                                 this[idx] = CurvePoint(lockedX, ny)
                             }
-                            onPointsChanged(updated)
+                            currentOnChange(updated)
                         }
                     },
                 )
@@ -218,21 +229,18 @@ fun ToneCurveEditor(
         Canvas(modifier = Modifier.fillMaxSize().padding(6.dp)) {
             val w = size.width
             val h = size.height
-            // Grid lines
             for (g in 1..3) {
                 val gx = w * g / 4f
                 val gy = h * g / 4f
                 drawLine(ZincBorder, Offset(gx, 0f), Offset(gx, h), strokeWidth = 1f)
                 drawLine(ZincBorder, Offset(0f, gy), Offset(w, gy), strokeWidth = 1f)
             }
-            // Linear diagonal reference
             drawLine(
                 color = Color.White.copy(alpha = 0.14f),
                 start = Offset(0f, h),
                 end = Offset(w, 0f),
                 strokeWidth = 1.2f,
             )
-            // Monotonic spline LUT
             val path = Path()
             lut.forEachIndexed { idx, yVal ->
                 val px = (idx / (lut.size - 1f)) * w
@@ -241,7 +249,6 @@ fun ToneCurveEditor(
             }
             drawPath(path, color = strokeColor, style = Stroke(width = 3.2f))
 
-            // Control nodes
             points.forEachIndexed { idx, pt ->
                 val cx = pt.x * w
                 val cy = h - pt.y * h
@@ -268,6 +275,9 @@ fun ColorWheelControl(
     onChange: (ColorWheelValue) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val currentValue by androidx.compose.runtime.rememberUpdatedState(value)
+    val currentOnChange by androidx.compose.runtime.rememberUpdatedState(onChange)
+
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -281,21 +291,27 @@ fun ColorWheelControl(
         Canvas(
             modifier = Modifier
                 .size(86.dp)
-                .pointerInput(value) {
+                .pointerInput(Unit) {
                     detectDragGestures { change, _ ->
                         change.consume()
+                        if (size.width <= 0 || size.height <= 0) return@detectDragGestures
                         val cx = size.width * 0.5f
                         val cy = size.height * 0.5f
-                        val maxR = min(cx, cy) - 6f
+                        val maxR = (min(cx, cy) - 6f).coerceAtLeast(1f)
                         val dx = change.position.x - cx
                         val dy = change.position.y - cy
                         val dist = hypot(dx, dy).coerceAtMost(maxR)
                         val angle = ((Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()) + 360f) % 360f
-                        onChange(value.copy(hueDeg = angle, saturation = (dist / maxR).coerceIn(0f, 1f)))
+                        currentOnChange(
+                            currentValue.copy(
+                                hueDeg = angle,
+                                saturation = (dist / maxR).coerceIn(0f, 1f),
+                            ),
+                        )
                     }
                 }
                 .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { onChange(ColorWheelValue()) })
+                    detectTapGestures(onDoubleTap = { currentOnChange(ColorWheelValue()) })
                 },
         ) {
             val radius = min(size.width, size.height) * 0.5f - 4f

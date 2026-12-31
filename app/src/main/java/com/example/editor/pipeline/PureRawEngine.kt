@@ -207,9 +207,19 @@ object PureRawEngine {
             if (chromaStrength > 0.005f) {
                 val sr = (newS + outCr[i]).coerceAtLeast(0f)
                 val sb = (newS + outCb[i]).coerceAtLeast(0f)
-                val nr = sr * sr
-                val nb = sb * sb
-                val ng = ((newL - 0.2126f * nr - 0.0722f * nb) / 0.7152f).coerceAtLeast(0f)
+                var nr = sr * sr
+                var nb = sb * sb
+                var ng = (newL - 0.2126f * nr - 0.0722f * nb) / 0.7152f
+                if (ng < 0f) {
+                    // Energy-preserving chroma pullback toward newL instead of hard clipping ng to 0
+                    val excess = 0.2126f * nr + 0.0722f * nb
+                    if (excess > 1e-6f) {
+                        val pull = (newL / excess).coerceIn(0f, 1f)
+                        nr *= pull
+                        nb *= pull
+                    }
+                    ng = 0f
+                }
                 rgb[i * 3] = nr
                 rgb[i * 3 + 1] = ng
                 rgb[i * 3 + 2] = nb

@@ -5,19 +5,30 @@ import com.example.data.EditParams
 import com.example.editor.masking.MaskEngine
 import com.example.editor.pipeline.LinearMath
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
- * Multi-Cue Auto White Balance Engine.
- * Combines:
- * 1. Neutral surface + Shades-of-Grey (Minkowski p = 6) illuminant estimation.
- * 2. White-patch highlights cue.
- * 3. RGB histogram skew across p25 / p50 / p82.
- * 4. Cast-tolerant face skin anchor detecting blue, green, magenta, or orange casts.
+ * 2-Stage Analytical Multi-Cue Auto White Balance Engine.
  *
- * Softly caps adjustments to ±72 warmth and ±52 tint and reports a plain-language diagnosis.
+ * Stage 1 — Illuminant Estimation (Closed-form analytical inversion of LinearMath.wbGains):
+ *   1. Excludes clipped highlights and near-black sensor noise.
+ *   2. Rejects balanced natural multi-hue scenes (e.g., blue sky + green foliage) so forests
+ *      do not turn magenta and skies do not turn orange.
+ *   3. Prioritizes true low-chroma neutral surfaces when available so warm portraits stay balanced.
+ *   4. For heavy casts where neutral surfaces become chromatic, locates the tightest dominant
+ *      flat-region mode peak in 2D log-chromaticity space (ln(R/G), ln(B/G)).
+ *   5. Analytically inverts the illuminant with LinearMath.wbGainsInverse().
+ *
+ * Stage 2 — Pre-Balanced Face Skin Verification:
+ *   Applies Stage 1 gains tentatively to the sampled buffer, re-runs exposure-invariant skin
+ *   detection on the pre-balanced image (catching heavy blue/green/magenta casts that shift
+ *   skin outside the raw locus), and gently refines residual face cast error.
+ *
+ * Softly caps adjustments to ±72 warmth and ±52 tint.
  */
 object AutoWbEngine {
     const val MAX_WARMTH = 72f
@@ -38,13 +49,23 @@ object AutoWbEngine {
     }
 
     fun analyzeBitmap(bitmap: Bitmap): AutoWbResult {
+        require(!bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0) {
+            "Bitmap is recycled or empty"
+        }
         val sampleMax = 140
         val scale = min(1f, sampleMax.toFloat() / max(bitmap.width, bitmap.height))
-        val w = (bitmap.width * scale).toInt().coerceAtLeast(16)
-        val h = (bitmap.height * scale).toInt().coerceAtLeast(16)
-        val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bitmap, w, h, true) else bitmap
+        val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
+        val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
+        val soft = if (bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+        } else bitmap
+        val scaled = if (soft.width != w || soft.height != h) {
+            Bitmap.createScaledBitmap(soft, w, h, true)
+        } else soft
         val px = IntArray(w * h)
         scaled.getPixels(px, 0, w, 0, 0, w, h)
+        if (scaled !== soft && scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        if (soft !== bitmap && !soft.isRecycled) soft.recycle()
         val linear = FloatArray(w * h * 3)
         for (i in px.indices) {
             val c = px[i]
@@ -57,91 +78,180 @@ object AutoWbEngine {
 
     fun analyzeLinear(linearRgb: FloatArray, width: Int, height: Int): AutoWbResult {
         val n = width * height
+        if (n <= 0) {
+            return AutoWbResult(0f, 0f, "none", "Already balanced", true, false)
+        }
 
-        // 1. Shades-of-Grey (Minkowski p = 6) & neutral surface cue
-        var p6R = 0.0; var p6G = 0.0; var p6B = 0.0
+        // ---- Stage 1: Gather clean non-clipped, non-noise chromaticity statistics ----
         var neutR = 0.0; var neutG = 0.0; var neutB = 0.0; var neutCount = 0
-
-        // 2. White-patch highlights cue
         var wpR = 0.0; var wpG = 0.0; var wpB = 0.0; var wpCount = 0
+        var skyHueCount = 0
+        var foliageHueCount = 0
+        var validCount = 0
 
-        // 3. Per-channel luminance samples for p25/p50/p82 skew
-        val rVals = FloatArray(n)
-        val gVals = FloatArray(n)
-        val bVals = FloatArray(n)
+        // 2D log-chromaticity histogram: ln(R/G) and ln(B/G) in [-1.2, +1.2] across 33x33 bins
+        val bins = 33
+        val histMin = -1.2f
+        val histSpan = 2.4f
+        val histW = FloatArray(bins * bins)
+        val histRSum = DoubleArray(bins * bins)
+        val histGSum = DoubleArray(bins * bins)
+        val histBSum = DoubleArray(bins * bins)
 
-        // 4. Cast-tolerant face skin anchor (wider than strict skin locus so heavy casts are caught!)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val i = row + x
+                val r = linearRgb[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val g = linearRgb[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val b = linearRgb[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(1e-4f)
+                val cMax = max(r, max(g, b))
+                val cMin = min(r, min(g, b))
+                val l = LinearMath.luminance(r, g, b)
+
+                // Reject clipped specular highlights and deep dark sensor noise
+                if (cMax >= 0.98f || l < 0.012f) continue
+                validCount++
+
+                val chroma = (cMax - cMin) / cMax
+
+                // Opposing natural landscape hue diversity check (sky + green foliage)
+                if (y < height * 0.55f && b > r * 1.35f && b > g * 1.15f && chroma > 0.30f) {
+                    skyHueCount++
+                }
+                if (g > r * 1.30f && g > b * 1.30f && chroma > 0.30f) {
+                    foliageHueCount++
+                }
+
+                // True low-chroma neutral surface cue (ignores skin, sky, foliage!)
+                if (chroma < 0.14f && l in 0.04f..0.90f) {
+                    neutR += r; neutG += g; neutB += b; neutCount++
+                }
+                if (chroma < 0.18f && l in 0.62f..0.94f) {
+                    wpR += r; wpG += g; wpB += b; wpCount++
+                }
+
+                // Prefer locally smooth regions (walls, backdrops, gray cards) for mode voting
+                val xr = min(width - 1, x + 1)
+                val dr = abs(linearRgb[(row + xr) * 3] - r)
+                val dg = abs(linearRgb[(row + xr) * 3 + 1] - g)
+                val db = abs(linearRgb[(row + xr) * 3 + 2] - b)
+                val grad = dr + dg + db
+                val flatnessW = exp(-grad * 10f).coerceIn(0.15f, 1.0f)
+
+                val lrg = ln(r / g).coerceIn(histMin, histMin + histSpan - 1e-4f)
+                val lbg = ln(b / g).coerceIn(histMin, histMin + histSpan - 1e-4f)
+                val bx = (((lrg - histMin) / histSpan) * bins).toInt().coerceIn(0, bins - 1)
+                val by = (((lbg - histMin) / histSpan) * bins).toInt().coerceIn(0, bins - 1)
+                val bi = by * bins + bx
+                histW[bi] += flatnessW
+                histRSum[bi] += r * flatnessW
+                histGSum[bi] += g * flatnessW
+                histBSum[bi] += b * flatnessW
+            }
+        }
+
+        if (validCount < 8) {
+            return AutoWbResult(0f, 0f, "none", "Already balanced", true, false)
+        }
+
+        // Natural opposing-hue outdoor landscape guard (blue sky + green foliage coexist)
+        val isNaturalMultiHueScene =
+            skyHueCount > validCount * 0.08f && foliageHueCount > validCount * 0.14f
+
+        val hasStrongNeutral = neutCount >= max(16, (validCount * 0.14f).toInt())
+        val hasWp = wpCount >= max(10, (validCount * 0.06f).toInt())
+
+        // Find dominant tight cluster in 2D log-chromaticity space (3x3 smoothed peak)
+        var bestScore = -1f
+        var bestBx = bins / 2
+        var bestBy = bins / 2
+        for (by in 1 until bins - 1) {
+            for (bx in 1 until bins - 1) {
+                var sum = 0f
+                for (dy in -1..1) {
+                    val row = (by + dy) * bins
+                    for (dx in -1..1) {
+                        sum += histW[row + bx + dx]
+                    }
+                }
+                if (sum > bestScore) {
+                    bestScore = sum
+                    bestBx = bx
+                    bestBy = by
+                }
+            }
+        }
+
+        var modeR = 0.0; var modeG = 0.0; var modeB = 0.0; var modeW = 0.0
+        for (dy in -1..1) {
+            val row = (bestBy + dy) * bins
+            for (dx in -1..1) {
+                val bi = row + bestBx + dx
+                modeR += histRSum[bi]
+                modeG += histGSum[bi]
+                modeB += histBSum[bi]
+                modeW += histW[bi]
+            }
+        }
+        val modeFix = if (modeW > 1e-4) {
+            LinearMath.wbGainsInverse((modeR / modeW).toFloat(), (modeG / modeW).toFloat(), (modeB / modeW).toFloat())
+        } else {
+            0f to 0f
+        }
+
+        var (warmth, tint) = when {
+            hasStrongNeutral -> {
+                val nFix = LinearMath.wbGainsInverse(
+                    (neutR / neutCount).toFloat(),
+                    (neutG / neutCount).toFloat(),
+                    (neutB / neutCount).toFloat(),
+                )
+                if (hasWp) {
+                    val wFix = LinearMath.wbGainsInverse(
+                        (wpR / wpCount).toFloat(),
+                        (wpG / wpCount).toFloat(),
+                        (wpB / wpCount).toFloat(),
+                    )
+                    (nFix.first * 0.78f + wFix.first * 0.22f) to (nFix.second * 0.78f + wFix.second * 0.22f)
+                } else {
+                    nFix
+                }
+            }
+            isNaturalMultiHueScene -> {
+                // Strong blue sky + lush green leaves means daylight is already near-neutral;
+                // do not pull green foliage magenta or blue sky orange.
+                (modeFix.first * 0.04f) to (modeFix.second * 0.03f)
+            }
+            else -> {
+                // Heavy cast pushed neutral surfaces outside chroma < 0.14: use tight mode cluster
+                modeFix
+            }
+        }
+
+        warmth = warmth.coerceIn(-MAX_WARMTH, MAX_WARMTH)
+        tint = tint.coerceIn(-MAX_TINT, MAX_TINT)
+
+        // ---- Stage 2: Pre-Balanced Skin Anchor Verification ----
+        val gains1 = LinearMath.wbGains(warmth, tint)
         var faceR = 0.0; var faceG = 0.0; var faceB = 0.0; var faceCount = 0
-
         for (i in 0 until n) {
-            val r = linearRgb[i * 3].coerceAtLeast(1e-4f)
-            val g = linearRgb[i * 3 + 1].coerceAtLeast(1e-4f)
-            val b = linearRgb[i * 3 + 2].coerceAtLeast(1e-4f)
-            rVals[i] = r; gVals[i] = g; bVals[i] = b
-
-            val l = LinearMath.luminance(r, g, b)
-            p6R += r.toDouble().pow(6.0)
-            p6G += g.toDouble().pow(6.0)
-            p6B += b.toDouble().pow(6.0)
-
-            val cMax = max(r, max(g, b))
-            val cMin = min(r, min(g, b))
-            val chroma = (cMax - cMin) / cMax
-
-            if (l in 0.06f..0.82f && chroma < 0.18f) {
-                neutR += r; neutG += g; neutB += b; neutCount++
-            }
-            if (l in 0.65f..0.96f && chroma < 0.25f) {
-                wpR += r; wpG += g; wpB += b; wpCount++
-            }
-
-            // Cast-tolerant face skin detection (catches blue, green, magenta, or orange tinted skin)
-            val strictSkin = MaskEngine.classifySkinExposureInvariant(r, g, b)
-            val y = i / width
-            val x = i % width
-            val inCenterBand = x > width * 0.18f && x < width * 0.82f && y > height * 0.10f && y < height * 0.78f
-            if (strictSkin > 0.35f || (inCenterBand && l in 0.08f..0.68f && chroma in 0.10f..0.55f && r >= b * 0.78f && strictSkin > 0.1f)) {
-                faceR += r; faceG += g; faceB += b; faceCount++
+            val r = linearRgb[i * 3] * gains1[0]
+            val g = linearRgb[i * 3 + 1] * gains1[1]
+            val b = linearRgb[i * 3 + 2] * gains1[2]
+            val skinW = MaskEngine.classifySkinExposureInvariant(r, g, b)
+            if (skinW > 0.35f) {
+                faceR += r
+                faceG += g
+                faceB += b
+                faceCount++
             }
         }
 
-        // Compute Shades-of-Grey vector
-        val sogR = p6R.pow(1.0 / 6.0).toFloat()
-        val sogG = p6G.pow(1.0 / 6.0).toFloat()
-        val sogB = p6B.pow(1.0 / 6.0).toFloat()
-        val sogWarmth = rbToWarmth(sogR, sogB)
-        val sogTint = gToTint(sogR, sogG, sogB)
-
-        // Neutral surface cue
-        val hasNeut = neutCount > max(12, n / 40)
-        val neutWarmth = if (hasNeut) rbToWarmth((neutR / neutCount).toFloat(), (neutB / neutCount).toFloat()) else sogWarmth
-        val neutTint = if (hasNeut) gToTint((neutR / neutCount).toFloat(), (neutG / neutCount).toFloat(), (neutB / neutCount).toFloat()) else sogTint
-
-        // White-patch cue
-        val hasWp = wpCount > max(8, n / 80)
-        val wpWarmth = if (hasWp) rbToWarmth((wpR / wpCount).toFloat(), (wpB / wpCount).toFloat()) else sogWarmth
-        val wpTint = if (hasWp) gToTint((wpR / wpCount).toFloat(), (wpG / wpCount).toFloat(), (wpB / wpCount).toFloat()) else sogTint
-
-        // Histogram skew across p25 / p50 / p82
-        rVals.sort(); gVals.sort(); bVals.sort()
-        val idxs = intArrayOf((n * 0.25f).toInt().coerceIn(0, n - 1), (n * 0.50f).toInt().coerceIn(0, n - 1), (n * 0.82f).toInt().coerceIn(0, n - 1))
-        var histWarmth = 0f
-        var histTint = 0f
-        for (idx in idxs) {
-            histWarmth += rbToWarmth(rVals[idx], bVals[idx])
-            histTint += gToTint(rVals[idx], gVals[idx], bVals[idx])
-        }
-        histWarmth /= 3f
-        histTint /= 3f
-
-        // Blend global cues
-        var warmth = sogWarmth * 0.28f + neutWarmth * 0.32f + wpWarmth * 0.16f + histWarmth * 0.24f
-        var tint = sogTint * 0.25f + neutTint * 0.32f + wpTint * 0.18f + histTint * 0.25f
-
-        // Cast-tolerant face skin anchor override/refinement
-        val usedFaceAnchor = faceCount >= max(20, n / 60)
+        val usedFaceAnchor = !isNaturalMultiHueScene && faceCount >= max(24, n / 55)
         var detectedCast = "neutral"
-        if (usedFaceAnchor) {
+
+        if (usedFaceAnchor && !hasStrongNeutral) {
             val fr = (faceR / faceCount).toFloat()
             val fg = (faceG / faceCount).toFloat()
             val fb = (faceB / faceCount).toFloat()
@@ -150,35 +260,33 @@ object AutoWbEngine {
             val cg = fg / sum
             val cb = fb / sum
 
-            // Ideal neutral-daylight skin chromaticity anchor (~r=0.43, g=0.33, b=0.24)
+            // Daylight skin locus residual check only when global neutral surfaces were absent
             val rbError = (cr - cb) - (0.43f - 0.24f)
             val gError = cg - 0.33f
-
             when {
                 cb > cr * 0.88f || rbError < -0.07f -> {
                     detectedCast = "blue cast on face"
-                    val faceWarmthFix = (-rbError * 195f).coerceIn(12f, MAX_WARMTH)
-                    warmth = warmth * 0.35f + faceWarmthFix * 0.65f
+                    val fix = (-rbError * 140f).coerceIn(8f, 38f)
+                    warmth = (warmth + fix * 0.5f).coerceIn(-MAX_WARMTH, MAX_WARMTH)
                 }
                 rbError > 0.18f -> {
                     detectedCast = "orange cast on face"
-                    val faceWarmthFix = (-rbError * 160f).coerceIn(-MAX_WARMTH, -10f)
-                    warmth = warmth * 0.35f + faceWarmthFix * 0.65f
+                    val fix = (-rbError * 120f).coerceIn(-38f, -8f)
+                    warmth = (warmth + fix * 0.5f).coerceIn(-MAX_WARMTH, MAX_WARMTH)
                 }
                 gError > 0.032f -> {
                     detectedCast = "green cast on face"
-                    val faceTintFix = (gError * 460f).coerceIn(10f, MAX_TINT)
-                    tint = tint * 0.35f + faceTintFix * 0.65f
+                    val fix = (gError * 360f).coerceIn(8f, 32f)
+                    tint = (tint + fix * 0.5f).coerceIn(-MAX_TINT, MAX_TINT)
                 }
                 gError < -0.035f -> {
                     detectedCast = "magenta cast on face"
-                    val faceTintFix = (gError * 420f).coerceIn(-MAX_TINT, -10f)
-                    tint = tint * 0.35f + faceTintFix * 0.65f
+                    val fix = (gError * 320f).coerceIn(-32f, -8f)
+                    tint = (tint + fix * 0.5f).coerceIn(-MAX_TINT, MAX_TINT)
                 }
             }
         }
 
-        // Soft cap to ±72 warmth / ±52 tint
         warmth = warmth.coerceIn(-MAX_WARMTH, MAX_WARMTH)
         tint = tint.coerceIn(-MAX_TINT, MAX_TINT)
 
@@ -197,6 +305,8 @@ object AutoWbEngine {
 
         if (detectedCast == "neutral") {
             detectedCast = when {
+                abs(tint) > abs(warmth) * 0.85f && tint > 7f -> "green cast"
+                abs(tint) > abs(warmth) * 0.85f && tint < -7f -> "magenta cast"
                 warmth > 8f -> "cool / blue cast"
                 warmth < -8f -> "warm / amber cast"
                 tint > 7f -> "green cast"
@@ -217,18 +327,5 @@ object AutoWbEngine {
             alreadyBalanced = false,
             usedFaceAnchor = usedFaceAnchor,
         )
-    }
-
-    /** Positive return means image is too blue (needs +warmth). */
-    private fun rbToWarmth(r: Float, b: Float): Float {
-        val ratio = (b - r) / max(r + b, 1e-4f)
-        return (ratio * 155f).coerceIn(-MAX_WARMTH, MAX_WARMTH)
-    }
-
-    /** Positive return means image has excess green (needs +magenta tint). */
-    private fun gToTint(r: Float, g: Float, b: Float): Float {
-        val rbAvg = (r + b) * 0.5f
-        val diff = (g - rbAvg) / max(g + rbAvg, 1e-4f)
-        return (diff * 210f).coerceIn(-MAX_TINT, MAX_TINT)
     }
 }

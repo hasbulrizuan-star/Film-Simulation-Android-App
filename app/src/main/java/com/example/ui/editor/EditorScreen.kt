@@ -183,7 +183,7 @@ fun EditorScreen(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            if (displayBitmap != null) {
+            if (displayBitmap != null && !displayBitmap.isRecycled) {
                 Image(
                     bitmap = displayBitmap.asImageBitmap(),
                     contentDescription = active?.displayName ?: "Edited photo preview",
@@ -261,7 +261,7 @@ fun EditorScreen(
                     contentColor = AmberOnContainer,
                 ),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                modifier = Modifier.height(40.dp).weight(1f).testTag("auto_edit_button"),
+                modifier = Modifier.height(48.dp).weight(1f).testTag("auto_edit_button"),
             ) {
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
@@ -274,7 +274,7 @@ fun EditorScreen(
                     contentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                modifier = Modifier.height(40.dp).weight(1f).testTag("auto_wb_button"),
+                modifier = Modifier.height(48.dp).weight(1f).testTag("auto_wb_button"),
             ) {
                 Icon(Icons.Default.WbAuto, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
@@ -362,7 +362,8 @@ fun EditorScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(ZincSurface)
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+                .testTag("editor_tabs_row"),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(EditorTab.entries) { tab ->

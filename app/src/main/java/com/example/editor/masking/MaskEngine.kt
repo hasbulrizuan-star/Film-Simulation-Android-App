@@ -122,9 +122,7 @@ object MaskEngine {
                     val ny = y * invH
                     val row = y * width
                     val spatialPrior = if (isFaceOnly) {
-                        val cx = 1f - abs(0.5f - 0.5f)
-                        val vert = smoothstep(((0.68f - abs(ny - 0.34f) * 1.4f)).coerceIn(0f, 1f))
-                        cx * vert
+                        smoothstep((0.68f - abs(ny - 0.34f) * 1.4f).coerceIn(0f, 1f))
                     } else {
                         1f
                     }
@@ -165,7 +163,7 @@ object MaskEngine {
                 for (y in 0 until height) {
                     val ny = y * invH
                     val row = y * width
-                    val headZone = smoothstep((1f - hypot((0.5f - 0.5f), (ny - 0.28f) * 2.4f)).coerceIn(0f, 1f))
+                    val headZone = smoothstep((1f - abs(ny - 0.28f) * 2.4f).coerceIn(0f, 1f))
                     for (x in 0 until width) {
                         val nx = x * invW
                         val i = row + x
@@ -237,6 +235,7 @@ object MaskEngine {
      * Operates on chromaticity ratios so deep shadows and sunlit highlights stay accurately detected.
      */
     fun classifySkinExposureInvariant(r: Float, g: Float, b: Float): Float {
+        if (!r.isFinite() || !g.isFinite() || !b.isFinite()) return 0f
         val sum = r + g + b
         if (sum < 0.008f) return 0f
         // Normalized chromaticity (invariant to exposure scaling!)
@@ -255,8 +254,9 @@ object MaskEngine {
             rOverG in 1.03f..1.90f && cb < 0.33f
 
         // Warm-tinted highlight skin stays tolerant as highlights compress toward white
+        // (Small emissive streetlamps in dark scenes are rejected contextually in AutoEditEngine.)
         val highlight = sum > 1.35f && r > g && g >= b * 0.96f &&
-            cr in 0.34f..0.48f && cb in 0.22f..0.33f
+            cr in 0.34f..0.48f && cb in 0.22f..0.33f && (r / max(b, 1e-4f)) < 1.95f
 
         return when {
             core -> {

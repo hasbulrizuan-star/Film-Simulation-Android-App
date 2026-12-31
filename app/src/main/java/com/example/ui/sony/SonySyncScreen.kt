@@ -56,7 +56,9 @@ fun SonySyncScreen(
     onDiscoverWifi: () -> Unit,
     onRefreshUsb: () -> Unit,
     onPickSafFolder: () -> Unit,
-    onStartImport: (String, Int) -> Unit,
+    onStartWifiImport: () -> Unit,
+    onStartSafImport: () -> Unit,
+    onImportUsbCamera: (String) -> Unit,
     onCancelImport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -159,7 +161,7 @@ fun SonySyncScreen(
                     }
                     if (state.sonyRemoteItems.isNotEmpty()) {
                         OutlinedButton(
-                            onClick = { onStartImport("Wi-Fi SOAP", state.sonyRemoteItems.size) },
+                            onClick = onStartWifiImport,
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                         ) {
                             Text("Pull All ${state.sonyRemoteItems.size} Full-Res Originals")
@@ -221,11 +223,24 @@ fun SonySyncScreen(
                         )
                     } else {
                         state.usbCameras.forEach { cam ->
-                            Text(
-                                "${cam.productName} ${if (cam.isSony) "(Sony ID 0x054C)" else ""}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = SignalGreen,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "${cam.productName} ${if (cam.isSony) "(Sony ID 0x054C)" else ""}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = SignalGreen,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(
+                                    onClick = { onImportUsbCamera(cam.deviceName) },
+                                    modifier = Modifier.height(48.dp),
+                                ) {
+                                    Text(if (cam.hasPermission) "Import MTP" else "Grant & Import")
+                                }
+                            }
                         }
                     }
                 }
@@ -259,7 +274,7 @@ fun SonySyncScreen(
                             color = FilmTeal,
                         )
                         Button(
-                            onClick = { onStartImport("SD / SAF", state.safFiles.size) },
+                            onClick = onStartSafImport,
                             colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                         ) {

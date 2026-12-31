@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +77,7 @@ fun FilmSimPanel(
                 val selected = profile == params.filmSim
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (selected) AmberContainer else ZincSurfaceElevated)
                         .border(1.dp, if (selected) AmberPrimary else ZincBorder, RoundedCornerShape(10.dp))
@@ -205,8 +207,9 @@ fun LightTonePanel(
                 style = MaterialTheme.typography.labelSmall,
                 color = AmberPrimary,
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .clickable { onUpdate(true) { it.copy(toneCurves = ToneCurves()) } }
-                    .padding(8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -323,6 +326,7 @@ fun ColorAndHslPanel(
                 val sel = band == selectedBand
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(Color(band.colorHex))

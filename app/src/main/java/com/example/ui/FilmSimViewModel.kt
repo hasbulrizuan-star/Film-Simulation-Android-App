@@ -2,8 +2,8 @@ package com.example.ui
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FilmSimApp
@@ -24,14 +24,17 @@ import com.example.editor.auto.AutoEditEngine
 import com.example.editor.auto.AutoWbEngine
 import com.example.editor.pipeline.FilmSimLibrary
 import com.example.editor.pipeline.LinearEditProcessor
+import com.example.editor.pipeline.SafeBitmapDecoder
 import com.example.export.BatchExportService
 import com.example.export.BatchExportWorker
 import com.example.sony.DetectedUsbCamera
 import com.example.sony.ImportedFolderFile
+import com.example.sony.SonyImportJob
 import com.example.sony.SonyImportService
 import com.example.sony.SonyMtpImporter
 import com.example.sony.SonyRemoteMediaItem
 import com.example.sony.SonySsdpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -107,8 +110,13 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
     val exportProgress = BatchExportService.progress
     val sonyProgress = SonyImportService.progress
 
-    private val decodedCache = HashMap<String, Bitmap>()
+    private val maxCacheKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 10L)
+        .coerceIn(16_384L, 65_536L).toInt()
+    private val decodedCache = object : LruCache<String, Bitmap>(maxCacheKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
     private var renderJob: Job? = null
+    private var persistJob: Job? = null
 
     init {
         val samplePhotos = buildInitialSamples()
@@ -120,6 +128,12 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
         selectPhoto(samplePhotos.first().id)
         refreshUsbCameras()
+        // Automatically bring Sony-imported full-res files into the filmstrip
+        viewModelScope.launch {
+            SonyImportService.importedEvents.collect { evt ->
+                importCapturedPhoto(evt.uri, evt.isRaw, evt.displayName, sourceLabel = "Sony Sync")
+            }
+        }
     }
 
     private fun buildInitialSamples(): List<PhotoItem> = listOf(
@@ -215,10 +229,18 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
         val photo = _uiState.value.photos.find { it.id == photoId } ?: return
         viewModelScope.launch {
-            val bmp = loadPreviewBitmap(photo)
-            if (bmp != null) {
-                _uiState.update { it.copy(originalBitmap = bmp) }
-                triggerRender(photo.editParams, debounceMs = 0L)
+            try {
+                val bmp = loadPreviewBitmap(photo)
+                if (bmp != null && !bmp.isRecycled) {
+                    _uiState.update { it.copy(originalBitmap = bmp) }
+                    triggerRender(photo.editParams, debounceMs = 0L)
+                } else {
+                    showToast("Unable to decode ${photo.displayName}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Preview error: ${t.message ?: "unsupported format"}")
             }
         }
     }
@@ -318,16 +340,25 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
     fun runAutoEditOnActive() {
         val photo = _uiState.value.activePhoto ?: return
         viewModelScope.launch {
-            val bmp = loadPreviewBitmap(photo) ?: return@launch
-            val result = withContext(Dispatchers.Default) { AutoEditEngine.analyzeBitmap(bmp) }
-            updateActiveParams(pushUndo = true) { result.applyTo(it) }
-            _uiState.update { state ->
-                state.copy(
-                    photos = state.photos.map { p ->
-                        if (p.id == photo.id) p.copy(autoDiagnosis = result.diagnosis, statusBadge = "AUTO") else p
-                    },
-                    statusToast = result.diagnosis,
-                )
+            try {
+                val bmp = loadPreviewBitmap(photo) ?: run {
+                    showToast("Image still loading — try again")
+                    return@launch
+                }
+                val result = withContext(Dispatchers.Default) { AutoEditEngine.analyzeBitmap(bmp) }
+                updateActiveParams(pushUndo = true) { result.applyTo(it) }
+                _uiState.update { state ->
+                    state.copy(
+                        photos = state.photos.map { p ->
+                            if (p.id == photo.id) p.copy(autoDiagnosis = result.diagnosis, statusBadge = "AUTO") else p
+                        },
+                        statusToast = result.diagnosis,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Auto Edit failed: ${t.message ?: "error"}")
             }
         }
     }
@@ -335,16 +366,25 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
     fun runAutoWbOnActive() {
         val photo = _uiState.value.activePhoto ?: return
         viewModelScope.launch {
-            val bmp = loadPreviewBitmap(photo) ?: return@launch
-            val result = withContext(Dispatchers.Default) { AutoWbEngine.analyzeBitmap(bmp) }
-            updateActiveParams(pushUndo = true) { result.applyTo(it) }
-            _uiState.update { state ->
-                state.copy(
-                    photos = state.photos.map { p ->
-                        if (p.id == photo.id) p.copy(autoWbDiagnosis = result.diagnosis) else p
-                    },
-                    statusToast = result.diagnosis,
-                )
+            try {
+                val bmp = loadPreviewBitmap(photo) ?: run {
+                    showToast("Image still loading — try again")
+                    return@launch
+                }
+                val result = withContext(Dispatchers.Default) { AutoWbEngine.analyzeBitmap(bmp) }
+                updateActiveParams(pushUndo = true) { result.applyTo(it) }
+                _uiState.update { state ->
+                    state.copy(
+                        photos = state.photos.map { p ->
+                            if (p.id == photo.id) p.copy(autoWbDiagnosis = result.diagnosis) else p
+                        },
+                        statusToast = result.diagnosis,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Auto WB failed: ${t.message ?: "error"}")
             }
         }
     }
@@ -354,30 +394,37 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         if (targets.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBatchBusy = true) }
-            val updatedMap = HashMap<String, Pair<EditParams, String>>()
-            withContext(Dispatchers.Default) {
-                for (p in targets) {
-                    val bmp = loadPreviewBitmap(p) ?: continue
-                    val res = AutoEditEngine.analyzeBitmap(bmp)
-                    updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+            try {
+                val updatedMap = HashMap<String, Pair<EditParams, String>>()
+                withContext(Dispatchers.Default) {
+                    for (p in targets) {
+                        val bmp = loadPreviewBitmap(p) ?: continue
+                        val res = AutoEditEngine.analyzeBitmap(bmp)
+                        updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+                    }
                 }
+                _uiState.update { state ->
+                    state.copy(
+                        photos = state.photos.map { p ->
+                            val pair = updatedMap[p.id]
+                            if (pair != null) p.copy(
+                                undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                                editParams = pair.first,
+                                autoDiagnosis = pair.second,
+                                statusBadge = "AUTO",
+                            ) else p
+                        },
+                        statusToast = "Auto Edit applied to ${updatedMap.size} photo(s)",
+                    )
+                }
+                _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Batch Auto failed: ${t.message ?: "error"}")
+            } finally {
+                _uiState.update { it.copy(isBatchBusy = false) }
             }
-            _uiState.update { state ->
-                state.copy(
-                    isBatchBusy = false,
-                    photos = state.photos.map { p ->
-                        val pair = updatedMap[p.id]
-                        if (pair != null) p.copy(
-                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
-                            editParams = pair.first,
-                            autoDiagnosis = pair.second,
-                            statusBadge = "AUTO",
-                        ) else p
-                    },
-                    statusToast = "Auto Edit applied to ${updatedMap.size} photo(s)",
-                )
-            }
-            _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
         }
     }
 
@@ -386,29 +433,36 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         if (targets.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBatchBusy = true) }
-            val updatedMap = HashMap<String, Pair<EditParams, String>>()
-            withContext(Dispatchers.Default) {
-                for (p in targets) {
-                    val bmp = loadPreviewBitmap(p) ?: continue
-                    val res = AutoWbEngine.analyzeBitmap(bmp)
-                    updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+            try {
+                val updatedMap = HashMap<String, Pair<EditParams, String>>()
+                withContext(Dispatchers.Default) {
+                    for (p in targets) {
+                        val bmp = loadPreviewBitmap(p) ?: continue
+                        val res = AutoWbEngine.analyzeBitmap(bmp)
+                        updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
+                    }
                 }
+                _uiState.update { state ->
+                    state.copy(
+                        photos = state.photos.map { p ->
+                            val pair = updatedMap[p.id]
+                            if (pair != null) p.copy(
+                                undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                                editParams = pair.first,
+                                autoWbDiagnosis = pair.second,
+                            ) else p
+                        },
+                        statusToast = "Auto WB balanced ${updatedMap.size} photo(s)",
+                    )
+                }
+                _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Batch Auto WB failed: ${t.message ?: "error"}")
+            } finally {
+                _uiState.update { it.copy(isBatchBusy = false) }
             }
-            _uiState.update { state ->
-                state.copy(
-                    isBatchBusy = false,
-                    photos = state.photos.map { p ->
-                        val pair = updatedMap[p.id]
-                        if (pair != null) p.copy(
-                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
-                            editParams = pair.first,
-                            autoWbDiagnosis = pair.second,
-                        ) else p
-                    },
-                    statusToast = "Auto WB balanced ${updatedMap.size} photo(s)",
-                )
-            }
-            _uiState.value.activePhoto?.let { triggerRender(it.editParams, debounceMs = 0L) }
         }
     }
 
@@ -548,28 +602,58 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Import photo from Photo Picker / SAF / .cube LUT
-    fun importPhotoUri(uri: Uri, displayName: String = "IMPORT_${System.currentTimeMillis() % 10000}.JPG") {
-        val id = "uri_${UUID.randomUUID()}"
+    // Import photo from Photo Picker / SAF / .cube LUT / Camera2 / Sony Sync
+    fun importPhotoUri(uri: Uri) {
+        viewModelScope.launch {
+            val displayName = withContext(Dispatchers.IO) {
+                SafeBitmapDecoder.queryDisplayName(
+                    app,
+                    uri,
+                    "PICKED_${System.currentTimeMillis() % 10000}.JPG",
+                )
+            }
+            val id = "uri_${UUID.randomUUID()}"
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            val isRaw = ext in setOf("dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef")
+            val item = PhotoItem(
+                id = id,
+                displayName = displayName,
+                sourceUri = uri.toString(),
+                isRaw = isRaw,
+                rawFormat = if (isRaw) ext.uppercase() else "JPEG",
+                cameraModel = "Imported",
+                statusBadge = if (isRaw) "RAW" else "NEW",
+            )
+            _uiState.update { it.copy(photos = listOf(item) + it.photos) }
+            selectPhoto(id)
+            showToast("Loaded $displayName into linear buffer")
+        }
+    }
+
+    fun importCapturedPhoto(
+        uri: Uri,
+        isRaw: Boolean,
+        displayName: String,
+        sourceLabel: String = "FilmSim Cam2",
+    ) {
         val ext = displayName.substringAfterLast('.', "").lowercase()
-        val isRaw = ext in setOf("dng", "arw", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef")
+        val id = "cap_${UUID.randomUUID()}"
         val item = PhotoItem(
             id = id,
             displayName = displayName,
             sourceUri = uri.toString(),
             isRaw = isRaw,
-            rawFormat = if (isRaw) ext.uppercase() else "JPEG",
-            cameraModel = "Imported",
+            rawFormat = if (isRaw) ext.uppercase().ifBlank { "DNG" } else "JPEG",
+            cameraModel = sourceLabel,
             statusBadge = if (isRaw) "RAW" else "NEW",
         )
         _uiState.update { it.copy(photos = listOf(item) + it.photos) }
-        selectPhoto(id)
-        showToast("Loaded $displayName into linear buffer")
     }
 
-    fun importCubeLut(uri: Uri, fileName: String) {
+    fun importCubeLut(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
+                val fileName = SafeBitmapDecoder.queryDisplayName(app, uri, "custom.cube")
                 val content = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                     ?: error("Cannot read LUT file")
                 val lut = FilmSimLibrary.parseCubeLut(content, fileName.substringBeforeLast('.'))
@@ -594,9 +678,13 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val targets = targetBatchPhotos(onlySelected)
         if (targets.isEmpty()) return
         viewModelScope.launch { settingsStore.saveExportConfig(config) }
-        BatchExportService.startBatch(app, targets, config)
-        BatchExportWorker.enqueueGuard(app)
-        showToast("Started background export (${targets.size} photo(s))")
+        val started = BatchExportService.startBatch(app, targets, config)
+        if (started) {
+            BatchExportWorker.enqueueGuard(app)
+            showToast("Started background export (${targets.size} photo(s))")
+        } else {
+            showToast("Could not start export service on this device state")
+        }
     }
 
     fun cancelBatchExport() {
@@ -661,8 +749,48 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startSonyBackgroundImport(modeLabel: String, count: Int) {
-        SonyImportService.startImport(app, modeLabel, count.coerceAtLeast(1))
+    fun startSonyWifiImport() {
+        val items = _uiState.value.sonyRemoteItems
+        if (items.isEmpty()) {
+            showToast("Discover Sony camera media first")
+            return
+        }
+        val started = SonyImportService.startImportJob(app, SonyImportJob.Wifi(items))
+        if (!started) showToast("Unable to start Wi-Fi import service")
+    }
+
+    fun startSonySafImport() {
+        val files = _uiState.value.safFiles
+        if (files.isEmpty()) {
+            showToast("Pick a DCIM folder first")
+            return
+        }
+        val started = SonyImportService.startImportJob(app, SonyImportJob.Saf(files))
+        if (!started) showToast("Unable to start folder sync service")
+    }
+
+    fun importFromUsbCamera(deviceName: String) {
+        sonyMtpImporter.requestUsbPermission(deviceName) { granted ->
+            if (!granted) {
+                showToast("USB permission denied")
+                return@requestUsbPermission
+            }
+            refreshUsbCameras()
+            viewModelScope.launch {
+                _uiState.update { it.copy(sonyStatus = "Listing MTP objects…") }
+                sonyMtpImporter.listMtpPhotos(deviceName).onSuccess { refs ->
+                    if (refs.isEmpty()) {
+                        _uiState.update { it.copy(sonyStatus = "No photos found on USB camera") }
+                    } else {
+                        _uiState.update { it.copy(sonyStatus = "Importing ${refs.size} MTP photo(s)…") }
+                        val started = SonyImportService.startImportJob(app, SonyImportJob.Mtp(refs))
+                        if (!started) showToast("Unable to start MTP import service")
+                    }
+                }.onFailure { e ->
+                    _uiState.update { it.copy(sonyStatus = "MTP scan failed: ${e.message}") }
+                }
+            }
+        }
     }
 
     fun cancelSonyImport() {
@@ -671,59 +799,76 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
 
     private fun triggerRender(params: EditParams, debounceMs: Long) {
         val baseBitmap = _uiState.value.originalBitmap ?: return
+        if (baseBitmap.isRecycled) return
         val lut = _uiState.value.customLut
         val overlayId = if (_uiState.value.showMaskOverlay) _uiState.value.selectedMaskId else null
         renderJob?.cancel()
         renderJob = viewModelScope.launch {
             if (debounceMs > 0) delay(debounceMs)
             _uiState.update { it.copy(isRendering = true) }
-            val result = LinearEditProcessor.renderBitmap(
-                source = baseBitmap,
-                params = params,
-                customLut = lut,
-                showMaskOverlayId = overlayId,
-                maxEdgePx = 720,
-            )
-            _uiState.update {
-                it.copy(
-                    renderedBitmap = result.bitmap,
-                    histogram = result.histogram,
-                    renderTimeMs = result.renderTimeMs,
-                    usedNativeEngine = result.usedNativeEngine,
-                    isRendering = false,
+            try {
+                val result = LinearEditProcessor.renderBitmap(
+                    source = baseBitmap,
+                    params = params,
+                    customLut = lut,
+                    showMaskOverlayId = overlayId,
+                    maxEdgePx = 640,
                 )
+                _uiState.update {
+                    it.copy(
+                        renderedBitmap = result.bitmap,
+                        histogram = result.histogram,
+                        renderTimeMs = result.renderTimeMs,
+                        usedNativeEngine = result.usedNativeEngine,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast("Render skipped: ${t.message ?: "error"}")
+            } finally {
+                _uiState.update { it.copy(isRendering = false) }
             }
         }
     }
 
     private fun persistEdit(photo: PhotoItem) {
-        viewModelScope.launch(Dispatchers.IO) {
-            repository.savePhotoEdit(
-                photoId = photo.id,
-                displayName = photo.displayName,
-                sourceUri = photo.sourceUri,
-                paramsJson = EditParamsSerializer.toJson(photo.editParams),
-                filmSimName = photo.editParams.filmSim.displayName,
-                autoDiagnosis = photo.autoDiagnosis,
-                autoWbDiagnosis = photo.autoWbDiagnosis,
-            )
+        persistJob?.cancel()
+        persistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            runCatching {
+                repository.savePhotoEdit(
+                    photoId = photo.id,
+                    displayName = photo.displayName,
+                    sourceUri = photo.sourceUri,
+                    paramsJson = EditParamsSerializer.toJson(photo.editParams),
+                    filmSimName = photo.editParams.filmSim.displayName,
+                    autoDiagnosis = photo.autoDiagnosis,
+                    autoWbDiagnosis = photo.autoWbDiagnosis,
+                )
+            }
         }
     }
 
     private suspend fun loadPreviewBitmap(photo: PhotoItem): Bitmap? = withContext(Dispatchers.IO) {
-        decodedCache[photo.id]?.let { return@withContext it }
+        decodedCache.get(photo.id)?.let { cached ->
+            if (!cached.isRecycled) return@withContext cached
+            decodedCache.remove(photo.id)
+        }
         val bmp = if (photo.drawableResId != null) {
-            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-            BitmapFactory.decodeResource(app.resources, photo.drawableResId, opts)
+            SafeBitmapDecoder.decodeResourceSampled(app, photo.drawableResId, PREVIEW_MAX_EDGE)
         } else if (photo.sourceUri != null) {
             runCatching {
-                val uri = Uri.parse(photo.sourceUri)
-                app.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
-                }
+                SafeBitmapDecoder.decodeUriSampled(app, Uri.parse(photo.sourceUri), PREVIEW_MAX_EDGE)
             }.getOrNull()
         } else null
-        if (bmp != null) decodedCache[photo.id] = bmp
+        if (bmp != null && !bmp.isRecycled) {
+            decodedCache.put(photo.id, bmp)
+        }
         bmp
+    }
+
+    companion object {
+        private const val PREVIEW_MAX_EDGE = 1280
     }
 }

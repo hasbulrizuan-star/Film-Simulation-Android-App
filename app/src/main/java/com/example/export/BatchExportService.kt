@@ -1,5 +1,7 @@
 package com.example.export
 
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -10,10 +12,12 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.FilmSimApp
 import com.example.MainActivity
 import com.example.data.ExportConfig
 import com.example.data.PhotoItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,78 +52,128 @@ class BatchExportService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) {
+        val action = intent?.action
+        val queue = pendingQueue.toList()
+        val config = pendingConfig
+
+        // Always satisfy startForeground() contract when launched via startForegroundService()
+        val initialText = if (action == ACTION_CANCEL) "Cancelling export…" else "Starting export (0/${queue.size})…"
+        val inForeground = startForegroundSafe(buildNotification(initialText, 0, queue.size.coerceAtLeast(1), 0))
+
+        if (action == ACTION_CANCEL || cancelRequested) {
             exportJob?.cancel()
             _progress.value = _progress.value.copy(
                 active = false,
                 cancelled = true,
                 statusMessage = "Export cancelled",
             )
-            releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            finishService(inForeground)
             return START_NOT_STICKY
         }
 
-        val queue = pendingQueue.toList()
-        val config = pendingConfig
         if (queue.isEmpty()) {
-            stopSelf()
+            finishService(inForeground)
             return START_NOT_STICKY
         }
 
-        val notif = buildNotification("Starting export (0/${queue.size})…", 0, queue.size, 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
+        cancelRequested = false
         acquireWakeLock()
 
         exportJob?.cancel()
         exportJob = serviceScope.launch {
             val startMs = System.currentTimeMillis()
             var succeeded = 0
-            for ((index, photo) in queue.withIndex()) {
-                if (!isActive) break
-                val pct = ((index * 100f) / queue.size).toInt()
-                val elapsedSec = (System.currentTimeMillis() - startMs) / 1000f
-                val eta = if (index > 0) ((elapsedSec / index) * (queue.size - index)).toInt() else queue.size * 2
+            try {
+                for ((index, photo) in queue.withIndex()) {
+                    if (!isActive || cancelRequested) break
+                    val pct = ((index * 100f) / queue.size).toInt()
+                    val elapsedSec = (System.currentTimeMillis() - startMs) / 1000f
+                    val eta = if (index > 0) ((elapsedSec / index) * (queue.size - index)).toInt() else queue.size * 2
 
-                _progress.value = BatchExportProgress(
-                    active = true,
-                    completed = index,
-                    total = queue.size,
-                    currentFile = photo.displayName,
-                    percent = pct,
-                    etaSeconds = eta,
-                    statusMessage = "Exporting ${index + 1}/${queue.size} • ${photo.displayName}",
+                    _progress.value = BatchExportProgress(
+                        active = true,
+                        completed = index,
+                        total = queue.size,
+                        currentFile = photo.displayName,
+                        percent = pct,
+                        etaSeconds = eta,
+                        statusMessage = "Exporting ${index + 1}/${queue.size} • ${photo.displayName}",
+                    )
+                    updateNotification("${photo.displayName} • $pct% • ETA ${eta}s", index, queue.size, pct)
+
+                    val res = BatchExportEngine.exportSinglePhoto(applicationContext, photo, config)
+                    if (res.isSuccess) succeeded++
+                }
+                if (cancelRequested) {
+                    _progress.value = BatchExportProgress(
+                        active = false,
+                        completed = succeeded,
+                        total = queue.size,
+                        percent = ((succeeded * 100f) / queue.size).toInt(),
+                        statusMessage = "Export cancelled ($succeeded/${queue.size} saved)",
+                        cancelled = true,
+                    )
+                } else {
+                    _progress.value = BatchExportProgress(
+                        active = false,
+                        completed = succeeded,
+                        total = queue.size,
+                        percent = 100,
+                        etaSeconds = 0,
+                        statusMessage = "Exported $succeeded/${queue.size} to DCIM/FilmSim",
+                    )
+                }
+            } catch (_: CancellationException) {
+                _progress.value = _progress.value.copy(
+                    active = false,
+                    cancelled = true,
+                    statusMessage = "Export cancelled",
                 )
-                updateNotification("${photo.displayName} • $pct% • ETA ${eta}s", index, queue.size, pct)
-
-                val res = BatchExportEngine.exportSinglePhoto(applicationContext, photo, config)
-                if (res.isSuccess) succeeded++
+            } catch (t: Throwable) {
+                _progress.value = _progress.value.copy(
+                    active = false,
+                    statusMessage = "Export error: ${t.message ?: "unknown"}",
+                )
+            } finally {
+                finishService(inForeground)
             }
-
-            _progress.value = BatchExportProgress(
-                active = false,
-                completed = succeeded,
-                total = queue.size,
-                percent = 100,
-                etaSeconds = 0,
-                statusMessage = "Exported $succeeded/${queue.size} to DCIM/FilmSim",
-            )
-            releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
 
         return START_NOT_STICKY
     }
 
+    private fun startForegroundSafe(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            true
+        } catch (t: Throwable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+                false
+            } else if (t is SecurityException || t is IllegalStateException) {
+                false
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun finishService(wasForeground: Boolean) {
+        releaseWakeLock()
+        if (wasForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
+        runCatching { stopSelf() }
+    }
+
     private fun updateNotification(text: String, done: Int, total: Int, pct: Int) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm?.notify(NOTIF_ID, buildNotification(text, done, total, pct))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(text, done, total, pct))
+        }
     }
 
     private fun buildNotification(text: String, done: Int, total: Int, pct: Int) =
@@ -150,10 +204,12 @@ class BatchExportService : Service() {
             .build()
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:BatchExport")
-            ?.apply { acquire(20 * 60 * 1000L) }
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:BatchExport")
+                ?.apply { acquire(20 * 60 * 1000L) }
+        }
     }
 
     private fun releaseWakeLock() {
@@ -180,19 +236,42 @@ class BatchExportService : Service() {
         @Volatile
         private var pendingConfig: ExportConfig = ExportConfig()
 
+        @Volatile
+        private var cancelRequested: Boolean = false
+
         private val _progress = MutableStateFlow(BatchExportProgress())
         val progress: StateFlow<BatchExportProgress> = _progress.asStateFlow()
 
-        fun startBatch(context: Context, photos: List<PhotoItem>, config: ExportConfig) {
+        fun startBatch(context: Context, photos: List<PhotoItem>, config: ExportConfig): Boolean {
+            if (photos.isEmpty()) return false
+            cancelRequested = false
             pendingQueue = photos
             pendingConfig = config
             val intent = Intent(context, BatchExportService::class.java)
-            context.startForegroundService(intent)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (t: Throwable) {
+                _progress.value = BatchExportProgress(
+                    active = false,
+                    total = photos.size,
+                    statusMessage = "Unable to start export service: ${t.message ?: "restricted"}",
+                )
+                false
+            }
         }
 
         fun cancelBatch(context: Context) {
-            val intent = Intent(context, BatchExportService::class.java).apply { action = ACTION_CANCEL }
-            context.startService(intent)
+            cancelRequested = true
+            _progress.value = _progress.value.copy(
+                active = false,
+                cancelled = true,
+                statusMessage = "Cancelling export…",
+            )
+            runCatching {
+                val intent = Intent(context, BatchExportService::class.java).apply { action = ACTION_CANCEL }
+                context.startService(intent)
+            }
         }
     }
 }

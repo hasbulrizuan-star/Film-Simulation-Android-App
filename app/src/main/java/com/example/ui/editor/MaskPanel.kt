@@ -78,12 +78,15 @@ fun MaskPanel(
         }
 
         // Add mask type chips
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        LazyRow(
+            modifier = Modifier.testTag("mask_types_row"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             items(MaskType.entries) { type ->
                 OutlinedButton(
                     onClick = { onAddMask(type) },
                     enabled = masks.size < EditParams.MAX_MASKS,
-                    modifier = Modifier.height(40.dp).testTag("add_mask_${type.name.lowercase()}"),
+                    modifier = Modifier.height(48.dp).testTag("add_mask_${type.name.lowercase()}"),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))

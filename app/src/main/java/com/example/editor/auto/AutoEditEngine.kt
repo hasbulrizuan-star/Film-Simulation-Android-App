@@ -10,23 +10,22 @@ import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
- * Intelligent On-Device Face- & Skin-Aware Auto Edit Engine (Bright, "Pop", Natural Skin).
+ * Closed-Loop Face- & Skin-Aware Auto Edit Engine (Bright, "Pop", Natural Skin).
  *
  * Key architecture:
- * - Exposure-invariant skin classification (core, shadow, and warm-tinted highlight skin).
- * - 20x20 spatial face-cluster finder with halo expansion and white-wall false-positive
- *   rejection (opposite-side enclosure check).
- * - Detects normal, underexposed, overblown, and split-lit faces.
- * - ITA° (Individual Typology Angle) skin-tone brightness targets tuned for luminous portraits:
- *     fair ~0.68 sRGB (ceiling 0.68 linear p90)
- *     medium ~0.62 sRGB (ceiling 0.62 linear p90)
- *     deep ~0.54 sRGB (ceiling 0.56 linear p90)
- * - Scene- & object-aware metering (foliage, warm scene, vivid color, blue sky, high-key/snow,
- *   night, backlit).
- * - Dark-object anchoring on a 20x20 grid (hair, black jackets, tires, crevices) pulling hazy
- *   shadows down to rich black without crushing deep skin tones.
+ * - Exposure-invariant skin classification with emissive streetlamp/specular rejection.
+ * - 20x20 spatial face-cluster finder with halo expansion, uniform beige-wall rejection
+ *   (frame-coverage + border-touching low-variance check), and neutral enclosure check.
+ * - Exposure-normalized true CIE D65 L*a*b* ITA° skin-tone classification (keeps Fair skin
+ *   classified as Fair even at -2 EV while preserving rich Deep skin tones).
+ * - Closed-loop tone solver: simulates LinearMath.applyZoneTone + applyContrast directly on
+ *   scene/face quantiles via binary search so projected skin sRGB, highlight headroom, and
+ *   dark-object black anchor hit exact targets without crushing shadows or blowing highlights.
+ * - Scene-aware metering with Reinhard log-average luminance key for Night, High-Key/Snow,
+ *   Backlit, Foliage, Blue Sky, Warm, and Vivid scenes.
  */
 object AutoEditEngine {
 
@@ -90,13 +89,23 @@ object AutoEditEngine {
     }
 
     fun analyzeBitmap(bitmap: Bitmap): AutoEditResult {
+        require(!bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0) {
+            "Bitmap is recycled or empty"
+        }
         val sampleMax = 160
         val scale = min(1f, sampleMax.toFloat() / max(bitmap.width, bitmap.height))
-        val w = (bitmap.width * scale).toInt().coerceAtLeast(20)
-        val h = (bitmap.height * scale).toInt().coerceAtLeast(20)
-        val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bitmap, w, h, true) else bitmap
+        val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
+        val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
+        val soft = if (bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+        } else bitmap
+        val scaled = if (soft.width != w || soft.height != h) {
+            Bitmap.createScaledBitmap(soft, w, h, true)
+        } else soft
         val px = IntArray(w * h)
         scaled.getPixels(px, 0, w, 0, 0, w, h)
+        if (scaled !== soft && scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        if (soft !== bitmap && !soft.isRecycled) soft.recycle()
         val linear = FloatArray(w * h * 3)
         for (i in px.indices) {
             val c = px[i]
@@ -123,11 +132,13 @@ object AutoEditEngine {
             val isBorder = y < height * 0.16f || y > height * 0.84f
             for (x in 0 until width) {
                 val i = y * width + x
-                val r = linearRgb[i * 3].coerceAtLeast(0f)
-                val g = linearRgb[i * 3 + 1].coerceAtLeast(0f)
-                val b = linearRgb[i * 3 + 2].coerceAtLeast(0f)
+                val r = linearRgb[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
+                val g = linearRgb[i * 3 + 1].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
+                val b = linearRgb[i * 3 + 2].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
                 val l = LinearMath.luminance(r, g, b)
                 lumas[i] = l
+                // Keep highlight skin detectable; emissive streetlamps in dark scenes are rejected
+                // contextually in the 20x20 grid check below (p50 < 0.06 && cellLuma >> p50).
                 skinWeights[i] = MaskEngine.classifySkinExposureInvariant(r, g, b)
 
                 if (isBorder || x < width * 0.12f || x > width * 0.88f) {
@@ -154,6 +165,7 @@ object AutoEditEngine {
         val p50 = sortedLumas[(n * 0.50f).toInt().coerceIn(0, n - 1)]
         val p85 = sortedLumas[(n * 0.85f).toInt().coerceIn(0, n - 1)]
         val p98 = sortedLumas[(n * 0.98f).toInt().coerceIn(0, n - 1)]
+        val logAvgL = LinearMath.logAverageLuminance(lumas)
         val borderMean = if (borderCount > 0) borderLumaSum / borderCount else p50
 
         // 20x20 spatial grid for face-cluster finding AND dark-object anchoring
@@ -168,9 +180,9 @@ object AutoEditEngine {
             for (x in 0 until width) {
                 val gx = (x * grid / width).coerceIn(0, grid - 1)
                 val i = y * width + x
-                val r = linearRgb[i * 3]
-                val g = linearRgb[i * 3 + 1]
-                val b = linearRgb[i * 3 + 2]
+                val r = linearRgb[i * 3].coerceAtLeast(0f)
+                val g = linearRgb[i * 3 + 1].coerceAtLeast(0f)
+                val b = linearRgb[i * 3 + 2].coerceAtLeast(0f)
                 val cMax = max(r, max(g, b))
                 val cMin = min(r, min(g, b))
                 val chroma = if (cMax > 1e-4f) (cMax - cMin) / cMax else 0f
@@ -191,14 +203,16 @@ object AutoEditEngine {
             }
         }
 
-        // Find strongest skin cell clusters & reject white-wall false positives via opposite-side enclosure check
+        // Find strongest skin cell clusters & reject white-wall and emissive-lamp false positives
         val faceMask = Array(grid) { BooleanArray(grid) }
         var faceCellCount = 0
         for (gy in 1 until grid - 1) {
             for (gx in 1 until grid - 1) {
                 if (skinDensity[gy][gx] < 0.32f) continue
                 val l = cellLuma[gy][gx]
-                // Opposite-side bright-neutral enclosure check rejects beige/warm white walls
+                // Reject isolated bright warm lamps in a dark night scene (extreme cell-vs-surround spike)
+                if (p50 < 0.06f && l > p50 * 12f && l > 0.35f) continue
+
                 val isHighNeutral = l > 0.72f && cellChroma[gy][gx] < 0.16f
                 val leftWall = cellLuma[gy][gx - 1] > 0.65f && skinDensity[gy][gx - 1] < 0.15f
                 val rightWall = cellLuma[gy][gx + 1] > 0.65f && skinDensity[gy][gx + 1] < 0.15f
@@ -212,8 +226,10 @@ object AutoEditEngine {
             }
         }
 
-        // Halo expansion: include immediate neighbors with partial skin density
+        // Halo expansion
         val expandedFace = Array(grid) { BooleanArray(grid) }
+        var expandedCellCount = 0
+        var touchesTop = false; var touchesBottom = false; var touchesLeft = false; var touchesRight = false
         for (gy in 0 until grid) {
             for (gx in 0 until grid) {
                 if (faceMask[gy][gx]) {
@@ -228,27 +244,57 @@ object AutoEditEngine {
                 }
             }
         }
+        for (gy in 0 until grid) {
+            for (gx in 0 until grid) {
+                if (expandedFace[gy][gx]) {
+                    expandedCellCount++
+                    if (gy == 0) touchesTop = true
+                    if (gy == grid - 1) touchesBottom = true
+                    if (gx == 0) touchesLeft = true
+                    if (gx == grid - 1) touchesRight = true
+                }
+            }
+        }
+        val borderTouchCount = listOf(touchesTop, touchesBottom, touchesLeft, touchesRight).count { it }
 
-        // Gather face skin statistics
+        // Gather face skin + background non-skin luminance statistics
         val faceLumas = ArrayList<Float>()
+        val nonFaceLumas = ArrayList<Float>()
         var faceRSum = 0f; var faceGSum = 0f; var faceBSum = 0f
-        if (faceCellCount >= 2) {
-            for (y in 0 until height) {
-                val gy = (y * grid / height).coerceIn(0, grid - 1)
-                for (x in 0 until width) {
-                    val gx = (x * grid / width).coerceIn(0, grid - 1)
-                    val i = y * width + x
-                    if (expandedFace[gy][gx] && skinWeights[i] > 0.25f) {
-                        faceLumas.add(lumas[i])
-                        faceRSum += linearRgb[i * 3]
-                        faceGSum += linearRgb[i * 3 + 1]
-                        faceBSum += linearRgb[i * 3 + 2]
-                    }
+        var faceLumaSum = 0.0; var faceLumaSqSum = 0.0
+
+        for (y in 0 until height) {
+            val gy = (y * grid / height).coerceIn(0, grid - 1)
+            for (x in 0 until width) {
+                val gx = (x * grid / width).coerceIn(0, grid - 1)
+                val i = y * width + x
+                val l = lumas[i]
+                if (faceCellCount >= 2 && expandedFace[gy][gx] && skinWeights[i] > 0.25f) {
+                    faceLumas.add(l)
+                    faceRSum += linearRgb[i * 3].coerceAtLeast(0f)
+                    faceGSum += linearRgb[i * 3 + 1].coerceAtLeast(0f)
+                    faceBSum += linearRgb[i * 3 + 2].coerceAtLeast(0f)
+                    faceLumaSum += l
+                    faceLumaSqSum += l * l
+                } else {
+                    nonFaceLumas.add(l)
                 }
             }
         }
 
-        val faceDetected = faceLumas.size >= max(18, (n * 0.008f).toInt())
+        // Uniform beige-wall false-positive guard:
+        // huge frame coverage (>52% grid) or touching >=3 frame edges with near-zero internal contrast
+        val fnRaw = faceLumas.size
+        val faceMeanL = if (fnRaw > 0) (faceLumaSum / fnRaw).toFloat() else 0f
+        val faceStdDev = if (fnRaw > 1) {
+            sqrt(((faceLumaSqSum / fnRaw) - (faceMeanL * faceMeanL)).coerceAtLeast(0.0)).toFloat()
+        } else 0f
+        val relFaceStdDev = faceStdDev / max(faceMeanL, 0.05f)
+        val isUniformWall = (expandedCellCount > grid * grid * 0.52f) ||
+            (borderTouchCount >= 3 && relFaceStdDev < 0.06f)
+
+        val faceDetected = !isUniformWall && fnRaw >= max(18, (n * 0.008f).toInt())
+
         var exposureEv = 0f
         var highlights = 0f
         var shadows = 0f
@@ -266,8 +312,8 @@ object AutoEditEngine {
 
         val sceneType = when {
             faceDetected -> SceneType.PORTRAIT
-            p50 < 0.08f && p85 < 0.35f -> SceneType.NIGHT
-            p50 > 0.56f && p85 > 0.80f -> SceneType.HIGH_KEY
+            p50 < 0.06f && p85 < 0.25f -> SceneType.NIGHT
+            p50 > 0.45f && p85 > 0.68f && p15 > 0.15f -> SceneType.HIGH_KEY
             borderMean > p50 * 1.9f && p50 < 0.22f -> SceneType.BACKLIT
             greenFoliageCount > n * 0.22f -> SceneType.FOLIAGE
             blueSkyCount > n * 0.18f -> SceneType.BLUE_SKY
@@ -283,116 +329,152 @@ object AutoEditEngine {
             val fP50 = faceLumas[(fn * 0.50f).toInt().coerceIn(0, fn - 1)]
             val fP90 = faceLumas[(fn * 0.90f).toInt().coerceIn(0, fn - 1)]
 
-            // Approximate ITA° from relative skin luminance vs yellowness proxy
-            val meanR = faceRSum / fn
-            val meanG = faceGSum / fn
-            val meanB = faceBSum / fn
-            val skinSrgbL = LinearMath.linearToSrgb(fP50)
-            val lStar = skinSrgbL * 100f
-            val bStarProxy = ((meanR * 0.5f + meanG * 0.5f - meanB) * 65f).coerceAtLeast(4f)
-            val itaDeg = Math.toDegrees(atan(((lStar - 50f) / bStarProxy).toDouble())).toFloat()
+            // Exposure-normalized true CIE D65 L*a*b* ITA° skin-tone classification.
+            // Anchor normalization gently against the scene's non-face background when the entire
+            // frame is severely under/overexposed so Fair skin at -2 EV stays classified as Fair.
+            val bgMedian = if (nonFaceLumas.isNotEmpty()) {
+                nonFaceLumas.sort()
+                nonFaceLumas[(nonFaceLumas.size * 0.55f).toInt().coerceIn(0, nonFaceLumas.size - 1)]
+            } else {
+                p50
+            }
+            val sceneRefScale = when {
+                bgMedian in 0.01f..0.09f -> (0.18f / max(bgMedian, 0.015f)).coerceIn(1.0f, 4.5f)
+                bgMedian > 0.52f && fP50 > 0.55f -> (0.18f / bgMedian).coerceIn(0.32f, 1.0f)
+                else -> 1.0f
+            }
+
+            val normR = (faceRSum / fn) * sceneRefScale
+            val normG = (faceGSum / fn) * sceneRefScale
+            val normB = (faceBSum / fn) * sceneRefScale
+            val lab = LinearMath.linearRgbToLab(normR, normG, normB)
+            val bStar = max(lab[2], 6f)
+            val itaDeg = Math.toDegrees(atan(((lab[0] - 50f) / bStar).toDouble())).toFloat()
 
             skinToneBand = when {
-                itaDeg >= 30f || fP50 >= 0.32f -> SkinToneBand.FAIR
-                itaDeg >= 0f || fP50 >= 0.17f -> SkinToneBand.MEDIUM
+                itaDeg >= 24f || (fP50 * sceneRefScale) >= 0.31f -> SkinToneBand.FAIR
+                itaDeg >= -4f || (fP50 * sceneRefScale) >= 0.17f -> SkinToneBand.MEDIUM
                 else -> SkinToneBand.DEEP
             }
 
+            val targetLinear = LinearMath.srgbToLinear(skinToneBand.targetSrgb)
             faceState = when {
                 fP90 > fP15 * 4.0f && fP15 < 0.12f -> FaceExposureState.SPLIT_LIT
-                fP50 < skinToneBand.targetSrgb.pow(2.2f) * 0.48f -> FaceExposureState.UNDEREXPOSED
+                fP50 < targetLinear * 0.48f -> FaceExposureState.UNDEREXPOSED
                 fP90 > skinToneBand.highlightCeilingLinearP90 * 1.25f -> FaceExposureState.OVERBLOWN
                 else -> FaceExposureState.NORMAL
             }
 
-            // Compute exposure EV targeting bright, luminous natural skin tone
-            val targetLinear = LinearMath.srgbToLinear(skinToneBand.targetSrgb)
-            val rawEv = log2((targetLinear / max(fP50, 0.015f)).coerceIn(0.20f, 5.5f))
-            exposureEv = rawEv.coerceIn(-1.65f, 1.95f)
-
-            // Enforce safe highlight ceiling backed by monotonic highlight recovery
-            val projectedP90 = fP90 * 2.0f.pow(exposureEv)
-            if (projectedP90 > skinToneBand.highlightCeilingLinearP90) {
-                val excess = (projectedP90 - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
-                highlights = -(excess * 95f).coerceIn(18f, 82f)
-                // If severely blown, trim EV slightly as well
-                if (projectedP90 > skinToneBand.highlightCeilingLinearP90 * 1.35f) {
-                    exposureEv = (exposureEv - 0.30f).coerceIn(-1.85f, 1.85f)
-                }
-            } else {
-                highlights = -18f
-            }
-
-            // Open shadows gently on split-lit or backlit faces
+            // Natural luminous skin styling
+            contrast = if (faceState == FaceExposureState.SPLIT_LIT) 10f else 14f
+            clarity = 8f
+            vibrance = 12f
+            saturation = 0f
+            dehaze = 5f
             shadows = when (faceState) {
-                FaceExposureState.SPLIT_LIT -> 44f
+                FaceExposureState.SPLIT_LIT -> 48f
                 FaceExposureState.UNDEREXPOSED -> 34f
                 else -> 22f
             }
 
-            // Natural luminous skin: crisp pop without over-saturating orange/red skin
-            contrast = 14f
-            clarity = 8f
-            vibrance = 12f
-            saturation = 0f
-            whites = if (p98 * 2f.pow(exposureEv) < 0.85f) 18f else 6f
-            dehaze = 5f
+            // Estimate highlights first from projected skin p90 before closed-loop EV solve
+            val rawEv = log2((targetLinear / max(fP50, 0.015f)).coerceIn(0.18f, 6.0f)).coerceIn(-1.85f, 2.25f)
+            val estP90 = fP90 * 2.0f.pow(rawEv)
+            highlights = when {
+                faceState == FaceExposureState.SPLIT_LIT -> -62f
+                estP90 > skinToneBand.highlightCeilingLinearP90 * 1.05f -> {
+                    val excess = (estP90 - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
+                    -(excess * 105f).coerceIn(22f, 88f)
+                }
+                else -> -16f
+            }
+            whites = if (p98 * 2f.pow(rawEv) < 0.85f) 16f else 4f
 
-            val projMidLinear = LinearMath.applyZoneTone(
-                lIn = fP50 * 2.0f.pow(exposureEv),
-                blacksNorm = blacks / 100f,
-                shadowsNorm = shadows / 100f,
-                highlightsNorm = highlights / 100f,
-                whitesNorm = whites / 100f,
-            )
-            projectedSkinSrgb = LinearMath.linearToSrgb(projMidLinear)
+            // Closed-loop 12-iteration binary search solving exact exposure EV through the real pipeline
+            var loEv = -1.95f
+            var hiEv = 2.25f
+            for (iter in 0 until 12) {
+                val midEv = (loEv + hiEv) * 0.5f
+                val simSkin = simulateToneLuma(
+                    lIn = fP50,
+                    ev = midEv,
+                    blacks = 0f,
+                    shadows = shadows,
+                    highlights = highlights,
+                    whites = whites,
+                    contrast = contrast,
+                )
+                if (simSkin < targetLinear) loEv = midEv else hiEv = midEv
+            }
+            exposureEv = ((loEv + hiEv) * 0.5f).coerceIn(-1.90f, 2.20f)
+
+            // Refine highlights after EV solve using true simulated p90
+            val simP90After = simulateToneLuma(fP90, exposureEv, 0f, shadows, highlights, whites, contrast)
+            if (simP90After > skinToneBand.highlightCeilingLinearP90) {
+                val over = (simP90After - skinToneBand.highlightCeilingLinearP90) / skinToneBand.highlightCeilingLinearP90
+                highlights = (highlights - over * 80f).coerceIn(-92f, -16f)
+            }
         } else {
-            // Scene- & object-aware metering
+            // Scene-aware metering using blended Reinhard log-average key + median
+            val keyL = (logAvgL * 0.55f + p50 * 0.45f).coerceAtLeast(0.012f)
             val targetMidLinear = when (sceneType) {
-                SceneType.NIGHT -> 0.14f
-                SceneType.HIGH_KEY -> 0.42f
+                SceneType.NIGHT -> 0.050f // Keep night moody, don't lift sky into muddy gray
+                SceneType.HIGH_KEY -> 0.62f // Keep snow crisp white!
                 SceneType.BACKLIT -> 0.24f
                 SceneType.BLUE_SKY -> 0.22f
-                else -> 0.22f
+                else -> 0.21f
             }
-            val rawEv = log2((targetMidLinear / max(p50, 0.015f)).coerceIn(0.25f, 4.0f))
-            exposureEv = rawEv.coerceIn(-1.45f, 1.75f)
+            val rawEv = log2((targetMidLinear / keyL).coerceIn(0.25f, 4.0f))
+            exposureEv = when (sceneType) {
+                SceneType.HIGH_KEY -> rawEv.coerceIn(-0.45f, 0.55f)
+                SceneType.NIGHT -> rawEv.coerceIn(-0.35f, 0.90f)
+                else -> rawEv.coerceIn(-1.45f, 1.75f)
+            }
 
             val projP98 = p98 * 2f.pow(exposureEv)
             highlights = when {
-                projP98 > 1.15f -> -62f
+                sceneType == SceneType.NIGHT -> -55f
+                sceneType == SceneType.HIGH_KEY -> -18f
+                projP98 > 1.15f -> -64f
                 projP98 > 0.90f -> -38f
                 else -> -12f
             }
             shadows = when (sceneType) {
                 SceneType.BACKLIT -> 52f
-                SceneType.NIGHT -> 36f
+                SceneType.NIGHT -> 28f
+                SceneType.HIGH_KEY -> 10f
                 else -> if (p15 < 0.04f) 32f else 18f
             }
-            whites = if (projP98 < 0.82f) 24f else 10f
+            whites = when {
+                sceneType == SceneType.HIGH_KEY -> 12f
+                projP98 < 0.82f -> 22f
+                else -> 8f
+            }
             contrast = when (sceneType) {
-                SceneType.HIGH_KEY -> 10f
-                SceneType.NIGHT -> 16f
+                SceneType.HIGH_KEY -> 8f
+                SceneType.NIGHT -> 14f
                 else -> 18f
             }
             clarity = when (sceneType) {
                 SceneType.FOLIAGE, SceneType.BLUE_SKY -> 18f
+                SceneType.HIGH_KEY -> 10f
                 else -> 14f
             }
             vibrance = when (sceneType) {
                 SceneType.VIVID -> 8f
-                SceneType.FOLIAGE, SceneType.BLUE_SKY -> 24f
+                SceneType.FOLIAGE, SceneType.BLUE_SKY -> 22f
                 else -> 18f
             }
             dehaze = when (sceneType) {
                 SceneType.BLUE_SKY, SceneType.FOLIAGE -> 14f
-                SceneType.NIGHT -> 8f
+                SceneType.HIGH_KEY -> 4f
+                SceneType.NIGHT -> 6f
                 else -> 8f
             }
         }
 
-        // Dark-object anchoring (hair, black jackets, tires, crevices) on 20x20 grid
-        // Pulls hazy shadows down to rich black without crushing deep skin tones
+        // Closed-loop dark-object anchoring (hair, black jackets, crevices)
+        // Simulates full EV + shadows + contrast + blacks curve so shadows never crush.
         var lowestDarkCluster = Float.MAX_VALUE
         var darkAnchorFound = false
         for (gy in 0 until grid) {
@@ -407,20 +489,33 @@ object AutoEditEngine {
             }
         }
 
-        if (darkAnchorFound) {
-            val projDark = LinearMath.evalZoneShadow(
-                l = lowestDarkCluster * 2f.pow(exposureEv),
-                shadowsNorm = shadows / 100f,
-            )
-            val protectDeepSkin = skinToneBand == SkinToneBand.DEEP
-            blacks = when {
-                projDark > 0.055f -> if (protectDeepSkin) -14f else -34f
-                projDark > 0.032f -> if (protectDeepSkin) -8f else -22f
-                projDark > 0.018f -> if (protectDeepSkin) -4f else -12f
-                else -> 0f
+        blacks = when {
+            sceneType == SceneType.HIGH_KEY -> if (p02 * 2f.pow(exposureEv) > 0.06f) -10f else 0f
+            sceneType == SceneType.NIGHT -> 0f
+            darkAnchorFound -> {
+                val protectDeepSkin = skinToneBand == SkinToneBand.DEEP
+                val simDark0 = simulateToneLuma(lowestDarkCluster, exposureEv, 0f, shadows, highlights, whites, contrast)
+                val targetDark = if (protectDeepSkin) 0.028f else 0.020f
+                if (simDark0 <= targetDark) {
+                    0f
+                } else {
+                    var loB = if (protectDeepSkin) -18f else -42f
+                    var hiB = 0f
+                    for (iter in 0 until 8) {
+                        val midB = (loB + hiB) * 0.5f
+                        val sd = simulateToneLuma(lowestDarkCluster, exposureEv, midB, shadows, highlights, whites, contrast)
+                        if (sd > targetDark) hiB = midB else loB = midB
+                    }
+                    ((loB + hiB) * 0.5f).coerceIn(if (protectDeepSkin) -18f else -42f, 0f)
+                }
             }
-        } else {
-            blacks = if (p02 * 2f.pow(exposureEv) > 0.035f) -16f else -4f
+            else -> if (p02 * 2f.pow(exposureEv) > 0.035f) -14f else -4f
+        }
+
+        if (faceDetected && faceLumas.isNotEmpty()) {
+            val fP50 = faceLumas[(faceLumas.size * 0.50f).toInt().coerceIn(0, faceLumas.size - 1)]
+            val finalSim = simulateToneLuma(fP50, exposureEv, blacks, shadows, highlights, whites, contrast)
+            projectedSkinSrgb = LinearMath.linearToSrgb(finalSim)
         }
 
         val roundedEv = (exposureEv * 20f).toInt() / 20f
@@ -430,7 +525,7 @@ object AutoEditEngine {
                 if (darkAnchorFound) append(" • Dark anchored")
                 append(" • ${if (roundedEv >= 0) "+" else ""}${"%.2f".format(roundedEv)} EV")
             } else {
-                append("${sceneType.label}")
+                append(sceneType.label)
                 if (darkAnchorFound) append(" • Rich black anchor")
                 append(" • ${if (roundedEv >= 0) "+" else ""}${"%.2f".format(roundedEv)} EV")
             }
@@ -455,5 +550,25 @@ object AutoEditEngine {
             projectedSkinSrgb = projectedSkinSrgb,
             diagnosis = diagnosis,
         )
+    }
+
+    private fun simulateToneLuma(
+        lIn: Float,
+        ev: Float,
+        blacks: Float,
+        shadows: Float,
+        highlights: Float,
+        whites: Float,
+        contrast: Float,
+    ): Float {
+        val exposed = max(0f, lIn * 2.0f.pow(ev))
+        val zoned = LinearMath.applyZoneTone(
+            lIn = exposed,
+            blacksNorm = blacks / 100f,
+            shadowsNorm = shadows / 100f,
+            highlightsNorm = highlights / 100f,
+            whitesNorm = whites / 100f,
+        )
+        return LinearMath.applyContrast(zoned, contrast / 100f)
     }
 }

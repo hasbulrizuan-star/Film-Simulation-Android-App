@@ -1,25 +1,35 @@
 package com.example.sony
 
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.FilmSimApp
 import com.example.MainActivity
+import com.example.editor.pipeline.SafeBitmapDecoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class SonySyncProgress(
@@ -30,8 +40,36 @@ data class SonySyncProgress(
     val statusMessage: String = "Idle — camera sensor OFF",
 )
 
+data class SonyImportedEvent(
+    val uri: Uri,
+    val displayName: String,
+    val isRaw: Boolean,
+)
+
+sealed interface SonyImportJob {
+    val label: String
+    val count: Int
+
+    data class Wifi(val items: List<SonyRemoteMediaItem>) : SonyImportJob {
+        override val label = "Wi-Fi SOAP"
+        override val count get() = items.size
+    }
+
+    data class Saf(val files: List<ImportedFolderFile>) : SonyImportJob {
+        override val label = "SD / SAF"
+        override val count get() = files.size
+    }
+
+    data class Mtp(val items: List<MtpPhotoRef>) : SonyImportJob {
+        override val label = "USB / MTP"
+        override val count get() = items.size
+    }
+}
+
 /**
- * Dedicated Foreground Service (dataSync) with PARTIAL_WAKE_LOCK for Sony Wi-Fi / USB / SAF imports.
+ * Dedicated Foreground Service (dataSync) with PARTIAL_WAKE_LOCK performing real
+ * Sony Wi-Fi SOAP downloads, USB/MTP object imports, and SAF SD card stream copies
+ * into Scoped Storage MediaStore (DCIM/FilmSim).
  */
 class SonyImportService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -41,61 +79,173 @@ class SonyImportService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) {
+        val action = intent?.action
+        val job = pendingJob
+
+        val inForeground = startForegroundSafe(
+            buildNotification(
+                text = if (action == ACTION_CANCEL) "Cancelling import…" else "Preparing ${job?.label ?: "Sony"} import…",
+                done = 0,
+                total = job?.count?.coerceAtLeast(1) ?: 1,
+            ),
+        )
+
+        if (action == ACTION_CANCEL || cancelRequested) {
             activeJob?.cancel()
             _progress.value = SonySyncProgress(active = false, statusMessage = "Import cancelled")
-            releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            finishService(inForeground)
             return START_NOT_STICKY
         }
 
-        val mode = intent?.getStringExtra(EXTRA_MODE) ?: "Wi-Fi SOAP"
-        val count = intent?.getIntExtra(EXTRA_COUNT, 0) ?: 0
-        startForegroundWithNotification("Preparing $mode import…", 0, count.coerceAtLeast(1))
+        if (job == null || job.count == 0) {
+            finishService(inForeground)
+            return START_NOT_STICKY
+        }
+
+        cancelRequested = false
         acquireWakeLock()
 
         activeJob?.cancel()
         activeJob = serviceScope.launch {
-            val total = count.coerceAtLeast(1)
-            for (i in 1..total) {
+            val total = job.count
+            var savedCount = 0
+            try {
+                when (job) {
+                    is SonyImportJob.Wifi -> {
+                        val ssdp = SonySsdpClient(applicationContext)
+                        for ((idx, item) in job.items.withIndex()) {
+                            if (!isActive || cancelRequested) break
+                            _progress.value = SonySyncProgress(
+                                active = true,
+                                modeLabel = job.label,
+                                completed = idx,
+                                total = total,
+                                statusMessage = "Pulling ${item.title} (${idx + 1}/$total)…",
+                            )
+                            updateNotification("Downloading ${item.title} (${idx + 1}/$total)", idx, total)
+                            val res = SafeBitmapDecoder.saveToDcimFilmSim(
+                                context = applicationContext,
+                                displayName = item.title,
+                                mimeType = item.mimeType,
+                            ) { out ->
+                                ssdp.downloadFullResOriginalToStream(item, out).isSuccess
+                            }
+                            res.onSuccess { uri ->
+                                savedCount++
+                                _importedEvents.tryEmit(SonyImportedEvent(uri, item.title, item.isRaw))
+                            }
+                        }
+                    }
+
+                    is SonyImportJob.Saf -> {
+                        for ((idx, file) in job.files.withIndex()) {
+                            if (!isActive || cancelRequested) break
+                            _progress.value = SonySyncProgress(
+                                active = true,
+                                modeLabel = job.label,
+                                completed = idx,
+                                total = total,
+                                statusMessage = "Copying ${file.displayName} (${idx + 1}/$total)…",
+                            )
+                            updateNotification("Copying ${file.displayName} (${idx + 1}/$total)", idx, total)
+                            val mime = if (file.isRaw) "image/x-sony-arw" else "image/jpeg"
+                            val res = SafeBitmapDecoder.saveToDcimFilmSim(
+                                context = applicationContext,
+                                displayName = file.displayName,
+                                mimeType = mime,
+                            ) { out ->
+                                contentResolver.openInputStream(file.uri)?.use { input ->
+                                    SafeBitmapDecoder.copyStream(input, out)
+                                    true
+                                } ?: false
+                            }
+                            res.onSuccess { uri ->
+                                savedCount++
+                                _importedEvents.tryEmit(SonyImportedEvent(uri, file.displayName, file.isRaw))
+                            }
+                        }
+                    }
+
+                    is SonyImportJob.Mtp -> {
+                        val mtp = SonyMtpImporter(applicationContext)
+                        for ((idx, ref) in job.items.withIndex()) {
+                            if (!isActive || cancelRequested) break
+                            _progress.value = SonySyncProgress(
+                                active = true,
+                                modeLabel = job.label,
+                                completed = idx,
+                                total = total,
+                                statusMessage = "Pulling MTP ${ref.displayName} (${idx + 1}/$total)…",
+                            )
+                            updateNotification("Importing ${ref.displayName} (${idx + 1}/$total)", idx, total)
+                            val res = mtp.importMtpObjectToDcim(ref)
+                            res.onSuccess { uri ->
+                                savedCount++
+                                _importedEvents.tryEmit(SonyImportedEvent(uri, ref.displayName, ref.isRaw))
+                            }
+                        }
+                    }
+                }
+
                 _progress.value = SonySyncProgress(
-                    active = true,
-                    modeLabel = mode,
-                    completed = i,
+                    active = false,
+                    modeLabel = job.label,
+                    completed = savedCount,
                     total = total,
-                    statusMessage = "Pulling full-res original $i/$total ($mode)",
+                    statusMessage = if (cancelRequested) {
+                        "Import cancelled ($savedCount/$total saved)"
+                    } else {
+                        "Imported $savedCount/$total full-res item(s) to DCIM/FilmSim"
+                    },
                 )
-                updateNotification("Importing $i / $total ($mode)", i, total)
-                delay(450L)
+            } catch (_: CancellationException) {
+                _progress.value = SonySyncProgress(active = false, statusMessage = "Import cancelled")
+            } catch (t: Throwable) {
+                _progress.value = SonySyncProgress(
+                    active = false,
+                    statusMessage = "Import failed: ${t.message ?: "unknown"}",
+                )
+            } finally {
+                pendingJob = null
+                finishService(inForeground)
             }
-            _progress.value = SonySyncProgress(
-                active = false,
-                modeLabel = mode,
-                completed = total,
-                total = total,
-                statusMessage = "Imported $total full-resolution item(s)",
-            )
-            releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
 
         return START_NOT_STICKY
     }
 
-    private fun startForegroundWithNotification(text: String, done: Int, total: Int) {
-        val notif = buildNotification(text, done, total)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+    private fun startForegroundSafe(notif: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        } catch (t: Throwable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+                false
+            } else if (t is SecurityException || t is IllegalStateException) {
+                false
+            } else {
+                false
+            }
         }
     }
 
+    private fun finishService(wasForeground: Boolean) {
+        releaseWakeLock()
+        if (wasForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
+        runCatching { stopSelf() }
+    }
+
     private fun updateNotification(text: String, done: Int, total: Int) {
-        val nm = getSystemService(android.app.NotificationManager::class.java)
-        nm?.notify(NOTIF_ID, buildNotification(text, done, total))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(text, done, total))
+        }
     }
 
     private fun buildNotification(text: String, done: Int, total: Int) =
@@ -126,10 +276,12 @@ class SonyImportService : Service() {
             .build()
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:SonyImport")
-            ?.apply { acquire(15 * 60 * 1000L) }
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:SonyImport")
+                ?.apply { acquire(15 * 60 * 1000L) }
+        }
     }
 
     private fun releaseWakeLock() {
@@ -149,23 +301,44 @@ class SonyImportService : Service() {
     companion object {
         private const val NOTIF_ID = 2042
         private const val ACTION_CANCEL = "com.example.sony.ACTION_CANCEL"
-        private const val EXTRA_MODE = "extra_mode"
-        private const val EXTRA_COUNT = "extra_count"
+
+        @Volatile
+        private var pendingJob: SonyImportJob? = null
+
+        @Volatile
+        private var cancelRequested: Boolean = false
 
         private val _progress = MutableStateFlow(SonySyncProgress())
         val progress: StateFlow<SonySyncProgress> = _progress.asStateFlow()
 
-        fun startImport(context: Context, modeLabel: String, count: Int) {
-            val intent = Intent(context, SonyImportService::class.java).apply {
-                putExtra(EXTRA_MODE, modeLabel)
-                putExtra(EXTRA_COUNT, count)
+        private val _importedEvents = MutableSharedFlow<SonyImportedEvent>(extraBufferCapacity = 64)
+        val importedEvents: SharedFlow<SonyImportedEvent> = _importedEvents.asSharedFlow()
+
+        fun startImportJob(context: Context, job: SonyImportJob): Boolean {
+            if (job.count == 0) return false
+            cancelRequested = false
+            pendingJob = job
+            val intent = Intent(context, SonyImportService::class.java)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (t: Throwable) {
+                _progress.value = SonySyncProgress(
+                    active = false,
+                    modeLabel = job.label,
+                    statusMessage = "Unable to start import service: ${t.message ?: "restricted"}",
+                )
+                false
             }
-            context.startForegroundService(intent)
         }
 
         fun cancelImport(context: Context) {
-            val intent = Intent(context, SonyImportService::class.java).apply { action = ACTION_CANCEL }
-            context.startService(intent)
+            cancelRequested = true
+            _progress.value = _progress.value.copy(active = false, statusMessage = "Cancelling import…")
+            runCatching {
+                val intent = Intent(context, SonyImportService::class.java).apply { action = ACTION_CANCEL }
+                context.startService(intent)
+            }
         }
     }
 }
