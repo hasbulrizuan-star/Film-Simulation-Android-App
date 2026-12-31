@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -20,10 +21,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,7 +37,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,11 +54,39 @@ import com.example.ui.theme.SignalRed
 import com.example.ui.theme.ZincBorder
 import com.example.ui.theme.ZincSurfaceElevated
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
+
+const val MAX_TONE_CURVE_POINTS = 7
+
+/**
+ * Adds a new tone curve control point sorted by X if fewer than MAX_TONE_CURVE_POINTS exist
+ * and no existing point is already within minSpacing.
+ */
+fun addToneCurvePoint(
+    points: List<CurvePoint>,
+    x: Float,
+    y: Float,
+    minSpacing: Float = 0.06f,
+): List<CurvePoint> {
+    if (points.size >= MAX_TONE_CURVE_POINTS) return points
+    val cx = x.coerceIn(0.05f, 0.95f)
+    val cy = y.coerceIn(0f, 1f)
+    if (points.any { abs(it.x - cx) < minSpacing }) return points
+    return (points + CurvePoint(cx, cy)).sortedBy { it.x }
+}
+
+/**
+ * Removes an interior tone curve point (index 1..lastIndex-1), keeping black/white endpoints locked.
+ */
+fun removeToneCurvePoint(points: List<CurvePoint>, index: Int): List<CurvePoint> {
+    if (points.size <= 2 || index <= 0 || index >= points.lastIndex) return points
+    return points.filterIndexed { i, _ -> i != index }
+}
 
 @Composable
 fun DarkroomSlider(
@@ -63,49 +97,104 @@ fun DarkroomSlider(
     modifier: Modifier = Modifier,
     valueFormat: (Float) -> String = { if (it > 0.05f) "+${it.toInt()}" else "${it.toInt()}" },
     onReset: (() -> Unit)? = null,
+    neutralValue: Float = if (range.start < 0f && range.endInclusive > 0f) 0f else range.start,
     accentColor: Color = AmberPrimary,
     testTag: String = "slider_${label.lowercase().replace(" ", "_")}",
 ) {
+    val haptic = LocalHapticFeedback.current
+    val isBipolar = range.start < 0f && range.endInclusive > 0f
+    val span = (range.endInclusive - range.start).coerceAtLeast(1e-4f)
+    val isModified = abs(value - neutralValue) > span * 0.005f
+    var lastHapticValue by remember { mutableFloatStateOf(value) }
+    val currentOnReset by rememberUpdatedState(onReset)
+
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (currentOnReset != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnReset?.invoke()
+                            }
+                        },
+                    )
+                },
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = if (onReset != null) {
-                    Modifier.pointerInput(Unit) {
-                        detectTapGestures(onDoubleTap = { onReset() })
-                    }
-                } else Modifier,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isModified) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (isModified && onReset != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(RoundedCornerShape(2.5.dp))
+                            .background(accentColor),
+                    )
+                }
+            }
             Text(
                 text = valueFormat(value),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (kotlin.math.abs(value - (range.start + range.endInclusive) * 0.5f) > 0.02f && range.start < 0f) {
-                    accentColor
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
+                fontWeight = if (isModified) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isModified) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onValueChange,
-            valueRange = range,
-            colors = SliderDefaults.colors(
-                thumbColor = accentColor,
-                activeTrackColor = accentColor,
-                inactiveTrackColor = ZincBorder,
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(40.dp)
-                .testTag(testTag),
-        )
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            // Subtle center neutral notch on bipolar sliders (-100..+100, -4..+4 EV, etc.)
+            if (isBipolar) {
+                val neutralFrac = ((neutralValue - range.start) / span).coerceIn(0f, 1f)
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(20.dp)
+                        .padding(horizontal = 10.dp),
+                ) {
+                    val nx = size.width * neutralFrac
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.28f),
+                        start = Offset(nx, size.height * 0.2f),
+                        end = Offset(nx, size.height * 0.8f),
+                        strokeWidth = 1.5.dp.toPx(),
+                    )
+                }
+            }
+            Slider(
+                value = value.coerceIn(range.start, range.endInclusive),
+                onValueChange = { raw ->
+                    val crossedNeutral = isBipolar &&
+                        ((lastHapticValue < neutralValue && raw >= neutralValue) ||
+                            (lastHapticValue > neutralValue && raw <= neutralValue))
+                    val hitBound = (raw <= range.start + 1e-4f && lastHapticValue > range.start + 1e-4f) ||
+                        (raw >= range.endInclusive - 1e-4f && lastHapticValue < range.endInclusive - 1e-4f)
+                    if (crossedNeutral || hitBound) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    lastHapticValue = raw
+                    onValueChange(raw)
+                },
+                valueRange = range,
+                colors = SliderDefaults.colors(
+                    thumbColor = accentColor,
+                    activeTrackColor = accentColor,
+                    inactiveTrackColor = ZincBorder,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .testTag(testTag),
+            )
+        }
     }
 }
 
@@ -113,23 +202,38 @@ fun DarkroomSlider(
 fun LiveRgbHistogram(
     data: LinearEditProcessor.HistogramData,
     modifier: Modifier = Modifier,
+    clippingOverlayActive: Boolean = false,
+    onToggleClipping: (() -> Unit)? = null,
 ) {
+    val interactiveModifier = if (onToggleClipping != null) {
+        Modifier
+            .minimumInteractiveComponentSize()
+            .clickable { onToggleClipping() }
+    } else Modifier
+
     Box(
         modifier = modifier
+            .then(interactiveModifier)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xB309090B))
-            .border(1.dp, ZincBorder, RoundedCornerShape(8.dp))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .background(Color(0xB809090B))
+            .border(
+                width = if (clippingOverlayActive) 1.5.dp else 1.dp,
+                color = if (clippingOverlayActive) AmberPrimary else ZincBorder,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+            .testTag("live_rgb_histogram"),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
             fun drawChannel(bins: FloatArray, color: Color, strokeOnly: Boolean = false) {
+                if (bins.size < 2) return
                 val path = Path()
                 path.moveTo(0f, h)
                 bins.forEachIndexed { idx, v ->
                     val x = (idx / (bins.size - 1f)) * w
-                    val y = h - (v.coerceIn(0f, 1f) * h * 0.92f)
+                    val y = h - (v.coerceIn(0f, 1f) * h * 0.90f)
                     path.lineTo(x, y)
                 }
                 path.lineTo(w, h)
@@ -137,32 +241,53 @@ fun LiveRgbHistogram(
                 if (strokeOnly) {
                     drawPath(path, color = color, style = Stroke(width = 1.4f))
                 } else {
-                    drawPath(path, color = color.copy(alpha = 0.24f))
+                    drawPath(path, color = color.copy(alpha = 0.25f))
                 }
             }
             drawChannel(data.r, SignalRed)
             drawChannel(data.g, SignalGreen)
             drawChannel(data.b, SignalBlue)
-            drawChannel(data.luma, Color.White.copy(alpha = 0.7f), strokeOnly = true)
+            drawChannel(data.luma, Color.White.copy(alpha = 0.72f), strokeOnly = true)
         }
-        // Clip indicators
-        if (data.shadowClipPct > 0.5f) {
+        // Shadow clip indicator triangle/badge
+        if (data.shadowClipPct > 0.4f || clippingOverlayActive) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .size(6.dp)
                     .clip(RoundedCornerShape(3.dp))
-                    .background(SignalBlue),
-            )
+                    .background(if (clippingOverlayActive) SignalBlue.copy(alpha = 0.85f) else SignalBlue)
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
+            ) {
+                if (clippingOverlayActive) {
+                    Text(
+                        text = "${"%.0f".format(data.shadowClipPct)}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                    )
+                } else {
+                    Spacer(Modifier.size(4.dp))
+                }
+            }
         }
-        if (data.highlightClipPct > 0.5f) {
+        // Highlight clip indicator triangle/badge
+        if (data.highlightClipPct > 0.4f || clippingOverlayActive) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(6.dp)
                     .clip(RoundedCornerShape(3.dp))
-                    .background(SignalRed),
-            )
+                    .background(if (clippingOverlayActive) SignalRed.copy(alpha = 0.85f) else SignalRed)
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
+            ) {
+                if (clippingOverlayActive) {
+                    Text(
+                        text = "${"%.0f".format(data.highlightClipPct)}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                    )
+                } else {
+                    Spacer(Modifier.size(4.dp))
+                }
+            }
         }
     }
 }
@@ -173,19 +298,55 @@ fun ToneCurveEditor(
     strokeColor: Color,
     onPointsChanged: (List<CurvePoint>) -> Unit,
     modifier: Modifier = Modifier,
+    histogramLuma: FloatArray? = null,
 ) {
+    val haptic = LocalHapticFeedback.current
     var draggingIndex by remember { mutableIntStateOf(-1) }
-    val currentPoints by androidx.compose.runtime.rememberUpdatedState(points)
-    val currentOnChange by androidx.compose.runtime.rememberUpdatedState(onPointsChanged)
+    val currentPoints by rememberUpdatedState(points)
+    val currentOnChange by rememberUpdatedState(onPointsChanged)
     val lut = remember(points) { LinearMath.buildCurveLut(points, 64) }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(148.dp)
+            .height(152.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(ZincSurfaceElevated)
             .border(1.dp, ZincBorder, RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = { offset ->
+                        val pts = currentPoints
+                        if (pts.size <= 2 || size.width <= 0 || size.height <= 0) return@detectTapGestures
+                        val nx = (offset.x / size.width).coerceIn(0f, 1f)
+                        val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
+                        val nearest = pts.indices.minByOrNull { i ->
+                            hypot(pts[i].x - nx, pts[i].y - ny)
+                        } ?: -1
+                        if (nearest in 1 until pts.lastIndex &&
+                            hypot(pts[nearest].x - nx, pts[nearest].y - ny) < 0.14f
+                        ) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentOnChange(removeToneCurvePoint(pts, nearest))
+                        }
+                    },
+                    onTap = { offset ->
+                        val pts = currentPoints
+                        if (size.width <= 0 || size.height <= 0) return@detectTapGestures
+                        val nx = (offset.x / size.width).coerceIn(0f, 1f)
+                        val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
+                        // Add a new control point if tapped away from existing nodes
+                        val tooClose = pts.any { hypot(it.x - nx, it.y - ny) < 0.10f }
+                        if (!tooClose) {
+                            val added = addToneCurvePoint(pts, nx, ny)
+                            if (added.size > pts.size) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnChange(added)
+                            }
+                        }
+                    },
+                )
+            }
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { offset ->
@@ -229,6 +390,21 @@ fun ToneCurveEditor(
         Canvas(modifier = Modifier.fillMaxSize().padding(6.dp)) {
             val w = size.width
             val h = size.height
+
+            // Optional subtle live luminance histogram backdrop
+            if (histogramLuma != null && histogramLuma.size >= 2) {
+                val hPath = Path()
+                hPath.moveTo(0f, h)
+                histogramLuma.forEachIndexed { idx, v ->
+                    val px = (idx / (histogramLuma.size - 1f)) * w
+                    val py = h - (v.coerceIn(0f, 1f) * h * 0.85f)
+                    hPath.lineTo(px, py)
+                }
+                hPath.lineTo(w, h)
+                hPath.close()
+                drawPath(hPath, color = Color.White.copy(alpha = 0.07f))
+            }
+
             for (g in 1..3) {
                 val gx = w * g / 4f
                 val gy = h * g / 4f
@@ -275,8 +451,9 @@ fun ColorWheelControl(
     onChange: (ColorWheelValue) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val currentValue by androidx.compose.runtime.rememberUpdatedState(value)
-    val currentOnChange by androidx.compose.runtime.rememberUpdatedState(onChange)
+    val haptic = LocalHapticFeedback.current
+    val currentValue by rememberUpdatedState(value)
+    val currentOnChange by rememberUpdatedState(onChange)
 
     Column(
         modifier = modifier,
@@ -311,7 +488,10 @@ fun ColorWheelControl(
                     }
                 }
                 .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { currentOnChange(ColorWheelValue()) })
+                    detectTapGestures(onDoubleTap = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnChange(ColorWheelValue())
+                    })
                 },
         ) {
             val radius = min(size.width, size.height) * 0.5f - 4f
@@ -342,6 +522,19 @@ fun ColorWheelControl(
                 radius = radius,
                 center = center,
             )
+            // Subtle center neutral crosshair
+            drawLine(
+                color = Color.White.copy(alpha = 0.16f),
+                start = Offset(center.x - 8f, center.y),
+                end = Offset(center.x + 8f, center.y),
+                strokeWidth = 1f,
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.16f),
+                start = Offset(center.x, center.y - 8f),
+                end = Offset(center.x, center.y + 8f),
+                strokeWidth = 1f,
+            )
             drawCircle(
                 color = ZincBorder,
                 radius = radius,
@@ -356,7 +549,7 @@ fun ColorWheelControl(
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "${(value.saturation * 100).toInt()}%",
+            text = if (value.saturation > 0.02f) "${value.hueDeg.toInt()}° • ${(value.saturation * 100).toInt()}%" else "Neutral",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
             color = if (value.saturation > 0.02f) AmberPrimary else MaterialTheme.colorScheme.onSurfaceVariant,

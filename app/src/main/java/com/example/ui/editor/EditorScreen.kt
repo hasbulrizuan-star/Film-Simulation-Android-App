@@ -1,6 +1,6 @@
 package com.example.ui.editor
 
-import androidx.compose.foundation.Image
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,11 +30,15 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.WbAuto
 import androidx.compose.material3.AlertDialog
@@ -62,6 +66,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
@@ -73,9 +79,13 @@ import coil.compose.AsyncImage
 import com.example.data.EditParams
 import com.example.data.LocalMask
 import com.example.data.MaskType
+import com.example.editor.metadata.ExifReader
+import com.example.editor.metadata.PhotoExifInfo
 import com.example.ui.EditorTab
 import com.example.ui.EditorUiState
 import com.example.ui.components.LiveRgbHistogram
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.AmberPrimary
@@ -111,8 +121,34 @@ fun EditorScreen(
     modifier: Modifier = Modifier,
 ) {
     val active = state.activePhoto
-    val displayBitmap = if (state.showBefore) state.originalBitmap else state.renderedBitmap ?: state.originalBitmap
+    val context = LocalContext.current
     var showRemoveConfirm by remember { mutableStateOf(false) }
+    var splitCompareEnabled by remember { mutableStateOf(false) }
+    var showClippingOverlay by remember { mutableStateOf(false) }
+    var isCanvasExpanded by remember { mutableStateOf(false) }
+    var showExifDialog by remember { mutableStateOf(false) }
+    var exifInfo by remember(active?.id) { mutableStateOf<PhotoExifInfo?>(null) }
+
+    BackHandler(enabled = isCanvasExpanded) {
+        isCanvasExpanded = false
+    }
+
+    LaunchedEffect(showExifDialog, active?.id) {
+        if (showExifDialog && active != null) {
+            exifInfo = withContext(Dispatchers.IO) {
+                ExifReader.read(
+                    context = context,
+                    uriString = active.sourceUri,
+                    displayName = active.displayName,
+                    formatLabel = active.rawFormat,
+                    fallbackWidth = state.originalBitmap?.width ?: 0,
+                    fallbackHeight = state.originalBitmap?.height ?: 0,
+                    fallbackIso = active.iso,
+                    fallbackShutter = active.shutterSpeed,
+                )
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -208,25 +244,12 @@ fun EditorScreen(
             }
         }
 
-        // Main Linear-Light Preview Canvas (press & hold for Before/After)
+        // Main Linear-Light Preview Canvas (pinch-to-zoom, pan, double-tap zoom, press & hold Before/After, split wipe, crop grid, clipping warnings)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1.0f)
-                .background(ObsidianBlack)
-                .then(
-                    if (active != null) {
-                        Modifier.pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    onShowBefore(true)
-                                    tryAwaitRelease()
-                                    onShowBefore(false)
-                                },
-                            )
-                        }
-                    } else Modifier,
-                ),
+                .background(ObsidianBlack),
             contentAlignment = Alignment.Center,
         ) {
             if (active == null) {
@@ -281,48 +304,91 @@ fun EditorScreen(
                     }
                 }
             } else {
-                if (displayBitmap != null && !displayBitmap.isRecycled) {
-                    Image(
-                        bitmap = displayBitmap.asImageBitmap(),
-                        contentDescription = active.displayName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(6.dp),
-                    )
-                } else {
-                    CircularProgressIndicator(color = AmberPrimary, modifier = Modifier.size(32.dp))
-                }
+                InteractiveEditorCanvas(
+                    originalBitmap = state.originalBitmap,
+                    renderedBitmap = state.renderedBitmap,
+                    contentDescription = active.displayName,
+                    showBeforeHold = state.showBefore,
+                    splitCompareEnabled = splitCompareEnabled,
+                    showCropGrid = state.activeTab == EditorTab.CROP && !isCanvasExpanded,
+                    showClippingOverlay = showClippingOverlay,
+                    photoKey = active.id,
+                    onShowBeforeHold = onShowBefore,
+                )
 
-                // Live RGB + Luma Histogram overlay
+                // Live Interactive RGB + Luma Histogram (tap to toggle red/blue clipping overlay)
                 LiveRgbHistogram(
                     data = state.histogram,
+                    clippingOverlayActive = showClippingOverlay,
+                    onToggleClipping = { showClippingOverlay = !showClippingOverlay },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp)
-                        .width(108.dp)
-                        .height(52.dp),
+                        .width(112.dp)
+                        .height(54.dp),
                 )
 
-                // Before / After or Film Sim Badge
-                Box(
+                // Top-left compact badge + floating pro inspection controls (Compare, EXIF, Fullscreen)
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (state.showBefore) AmberPrimary else Color(0xB309090B))
-                        .border(1.dp, if (state.showBefore) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = if (state.showBefore) "BEFORE (RAW)" else active.editParams.filmSim.shortName,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (state.showBefore) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (state.showBefore) AmberPrimary else Color(0xCC09090B))
+                            .border(1.dp, if (state.showBefore) AmberPrimary else ZincBorder, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = if (state.showBefore) "BEFORE (RAW)" else active.editParams.filmSim.shortName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (state.showBefore) ObsidianBlack else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = { splitCompareEnabled = !splitCompareEnabled },
+                            modifier = Modifier.testTag("editor_split_compare_button"),
+                        ) {
+                            Icon(
+                                Icons.Default.Compare,
+                                contentDescription = "Toggle Split Before/After",
+                                tint = if (splitCompareEnabled) AmberPrimary else Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { showExifDialog = true },
+                            modifier = Modifier.testTag("editor_exif_info_button"),
+                        ) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = "Photo Info and EXIF",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { isCanvasExpanded = !isCanvasExpanded },
+                            modifier = Modifier.testTag("editor_expand_canvas_button"),
+                        ) {
+                            Icon(
+                                if (isCanvasExpanded) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                                contentDescription = if (isCanvasExpanded) "Show Controls" else "Expand Preview Canvas",
+                                tint = if (isCanvasExpanded) AmberPrimary else Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
 
                 // Auto Edit / Auto WB diagnosis pill
                 val diag = active.autoDiagnosis ?: active.autoWbDiagnosis
-                if (diag != null && !state.showBefore) {
+                if (diag != null && !state.showBefore && !splitCompareEnabled && !showClippingOverlay) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -344,6 +410,7 @@ fun EditorScreen(
             }
         }
 
+        if (!isCanvasExpanded) {
         // Quick Action Row: Auto Edit | Auto WB | Copy | Paste | Reset
         Row(
             modifier = Modifier
@@ -504,9 +571,10 @@ fun EditorScreen(
                 }
             }
         }
+        } // end if (!isCanvasExpanded)
 
-        // Scrollable Adjustment Drawer (only shown when a photo is loaded)
-        if (active != null) {
+        // Scrollable Adjustment Drawer (only shown when a photo is loaded and canvas is not expanded)
+        if (active != null && !isCanvasExpanded) {
             val params = active.editParams
             Box(
                 modifier = Modifier
@@ -518,7 +586,7 @@ fun EditorScreen(
             ) {
                 when (state.activeTab) {
                     EditorTab.FILM -> FilmSimPanel(params, onUpdateParams, onPickLut)
-                    EditorTab.LIGHT -> LightTonePanel(params, onUpdateParams)
+                    EditorTab.LIGHT -> LightTonePanel(params, onUpdateParams, histogramLuma = state.histogram.luma)
                     EditorTab.COLOR -> ColorAndHslPanel(params, onUpdateParams, onAutoWb, active.autoWbDiagnosis)
                     EditorTab.DETAIL -> PureRawDetailPanel(params, state.usedNativeEngine, onUpdateParams)
                     EditorTab.EFFECTS -> EffectsPanel(params, onUpdateParams)
@@ -564,6 +632,22 @@ fun EditorScreen(
                     Text("Remove")
                 }
             },
+        )
+    }
+
+    if (showExifDialog && active != null) {
+        val info = exifInfo ?: PhotoExifInfo(
+            displayName = active.displayName,
+            formatLabel = active.rawFormat,
+            dimensionsLabel = state.originalBitmap?.let { "${it.width} × ${it.height} px" } ?: "—",
+            isoLabel = if (active.iso > 0) "ISO ${active.iso}" else "—",
+            shutterLabel = active.shutterSpeed.ifBlank { "—" },
+        )
+        PhotoExifDialog(
+            exif = info,
+            activeFilmSim = active.editParams.filmSim.displayName,
+            activeMaskCount = active.editParams.masks.size,
+            onDismiss = { showExifDialog = false },
         )
     }
 }

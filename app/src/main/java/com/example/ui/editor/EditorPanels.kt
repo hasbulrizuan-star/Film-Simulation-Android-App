@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.AspectPreset
+import com.example.data.CropSettings
 import com.example.data.EditParams
 import com.example.data.FilmSimProfile
 import com.example.data.HslAdjustment
@@ -136,7 +137,14 @@ fun FilmSimPanel(
                 range = 0f..100f,
                 valueFormat = { "${it.toInt()}%" },
                 onValueChange = { v -> onUpdate(false) { it.copy(customLutStrength = v) } },
+                onReset = { onUpdate(true) { it.copy(customLutStrength = 100f) } },
             )
+            OutlinedButton(
+                onClick = { onUpdate(true) { it.copy(customLutName = null, customLutPath = null, customLutStrength = 100f) } },
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("clear_lut_button"),
+            ) {
+                Text("Remove Custom LUT", style = MaterialTheme.typography.labelLarge)
+            }
         }
     }
 }
@@ -145,6 +153,7 @@ fun FilmSimPanel(
 fun LightTonePanel(
     params: EditParams,
     onUpdate: (Boolean, (EditParams) -> EditParams) -> Unit,
+    histogramLuma: FloatArray? = null,
 ) {
     var curveChannel by remember { mutableStateOf("Master") }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -231,6 +240,7 @@ fun LightTonePanel(
         ToneCurveEditor(
             points = pts,
             strokeColor = col,
+            histogramLuma = histogramLuma,
             onPointsChanged = { updated ->
                 onUpdate(false) { p ->
                     val tc = when (curveChannel) {
@@ -242,6 +252,11 @@ fun LightTonePanel(
                     p.copy(toneCurves = tc)
                 }
             },
+        )
+        Text(
+            text = "Tap to add point (max 7) • Double-tap point to remove",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -296,12 +311,14 @@ fun ColorAndHslPanel(
             value = params.vibrance,
             range = -100f..100f,
             onValueChange = { v -> onUpdate(false) { it.copy(vibrance = v) } },
+            onReset = { onUpdate(true) { it.copy(vibrance = 0f) } },
         )
         DarkroomSlider(
             label = "Saturation",
             value = params.saturation,
             range = -100f..100f,
             onValueChange = { v -> onUpdate(false) { it.copy(saturation = v) } },
+            onReset = { onUpdate(true) { it.copy(saturation = 0f) } },
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -317,10 +334,40 @@ fun ColorAndHslPanel(
         }
 
         Spacer(Modifier.height(4.dp))
-        Text("8-Band HSL", style = MaterialTheme.typography.titleSmall)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("8-Band HSL", style = MaterialTheme.typography.titleSmall)
+            val bandIsModified = kotlin.math.abs(bandAdj.hue) > 0.5f ||
+                kotlin.math.abs(bandAdj.saturation) > 0.5f ||
+                kotlin.math.abs(bandAdj.luminance) > 0.5f
+            if (bandIsModified) {
+                Text(
+                    "Reset ${selectedBand.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberPrimary,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            onUpdate(true) { p ->
+                                val map = p.hsl.toMutableMap()
+                                map[selectedBand] = HslAdjustment()
+                                p.copy(hsl = map)
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(HslBand.entries) { band ->
                 val sel = band == selectedBand
+                val adj = params.hsl[band] ?: HslAdjustment()
+                val edited = kotlin.math.abs(adj.hue) > 0.5f ||
+                    kotlin.math.abs(adj.saturation) > 0.5f ||
+                    kotlin.math.abs(adj.luminance) > 0.5f
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -329,7 +376,18 @@ fun ColorAndHslPanel(
                         .background(Color(band.colorHex))
                         .border(if (sel) 2.5.dp else 1.dp, if (sel) Color.White else ZincBorder, CircleShape)
                         .clickable { selectedBand = band },
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (edited) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .border(1.dp, Color.Black, CircleShape),
+                        )
+                    }
+                }
             }
         }
         DarkroomSlider(
@@ -341,6 +399,13 @@ fun ColorAndHslPanel(
                 onUpdate(false) { p ->
                     val map = p.hsl.toMutableMap()
                     map[selectedBand] = bandAdj.copy(hue = v)
+                    p.copy(hsl = map)
+                }
+            },
+            onReset = {
+                onUpdate(true) { p ->
+                    val map = p.hsl.toMutableMap()
+                    map[selectedBand] = bandAdj.copy(hue = 0f)
                     p.copy(hsl = map)
                 }
             },
@@ -357,6 +422,13 @@ fun ColorAndHslPanel(
                     p.copy(hsl = map)
                 }
             },
+            onReset = {
+                onUpdate(true) { p ->
+                    val map = p.hsl.toMutableMap()
+                    map[selectedBand] = bandAdj.copy(saturation = 0f)
+                    p.copy(hsl = map)
+                }
+            },
         )
         DarkroomSlider(
             label = "${selectedBand.label} Luminance",
@@ -367,6 +439,13 @@ fun ColorAndHslPanel(
                 onUpdate(false) { p ->
                     val map = p.hsl.toMutableMap()
                     map[selectedBand] = bandAdj.copy(luminance = v)
+                    p.copy(hsl = map)
+                }
+            },
+            onReset = {
+                onUpdate(true) { p ->
+                    val map = p.hsl.toMutableMap()
+                    map[selectedBand] = bandAdj.copy(luminance = 0f)
                     p.copy(hsl = map)
                 }
             },
@@ -399,6 +478,7 @@ fun ColorAndHslPanel(
             value = params.colorGrading.balance,
             range = -100f..100f,
             onValueChange = { v -> onUpdate(false) { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } },
+            onReset = { onUpdate(true) { it.copy(colorGrading = it.colorGrading.copy(balance = 0f)) } },
         )
     }
 }
@@ -451,6 +531,7 @@ fun PureRawDetailPanel(
             range = 0f..100f,
             valueFormat = { "${it.toInt()}" },
             onValueChange = { v -> onUpdate(false) { it.copy(sharpen = v) } },
+            onReset = { onUpdate(true) { it.copy(sharpen = 0f) } },
         )
         DarkroomSlider(
             label = "Noise Reduction",
@@ -458,6 +539,7 @@ fun PureRawDetailPanel(
             range = 0f..100f,
             valueFormat = { "${it.toInt()}" },
             onValueChange = { v -> onUpdate(false) { it.copy(noiseReduction = v) } },
+            onReset = { onUpdate(true) { it.copy(noiseReduction = 0f) } },
         )
         DarkroomSlider(
             label = "Color Noise Reduction",
@@ -465,6 +547,7 @@ fun PureRawDetailPanel(
             range = 0f..100f,
             valueFormat = { "${it.toInt()}" },
             onValueChange = { v -> onUpdate(false) { it.copy(colorNoiseReduction = v) } },
+            onReset = { onUpdate(true) { it.copy(colorNoiseReduction = 0f) } },
         )
     }
 }
@@ -475,16 +558,16 @@ fun EffectsPanel(
     onUpdate: (Boolean, (EditParams) -> EditParams) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        DarkroomSlider(label = "Texture", value = params.texture, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(texture = v) } })
-        DarkroomSlider(label = "Clarity", value = params.clarity, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(clarity = v) } })
-        DarkroomSlider(label = "Dehaze", value = params.dehaze, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(dehaze = v) } })
-        DarkroomSlider(label = "Film Grain", value = params.filmGrain, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(filmGrain = v) } })
-        DarkroomSlider(label = "Halation", value = params.halation, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(halation = v) } })
-        DarkroomSlider(label = "Bloom", value = params.bloom, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(bloom = v) } })
-        DarkroomSlider(label = "Edge Bokeh", value = params.bokeh, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(bokeh = v) } })
-        DarkroomSlider(label = "Vignette Amount", value = params.vignetteAmount, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(vignetteAmount = v) } })
-        DarkroomSlider(label = "Vignette Midpoint", value = params.vignetteMidpoint, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(vignetteMidpoint = v) } })
-        DarkroomSlider(label = "Vignette Feather", value = params.vignetteFeather, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(vignetteFeather = v) } })
+        DarkroomSlider(label = "Texture", value = params.texture, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(texture = v) } }, onReset = { onUpdate(true) { it.copy(texture = 0f) } })
+        DarkroomSlider(label = "Clarity", value = params.clarity, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(clarity = v) } }, onReset = { onUpdate(true) { it.copy(clarity = 0f) } })
+        DarkroomSlider(label = "Dehaze", value = params.dehaze, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(dehaze = v) } }, onReset = { onUpdate(true) { it.copy(dehaze = 0f) } })
+        DarkroomSlider(label = "Film Grain", value = params.filmGrain, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(filmGrain = v) } }, onReset = { onUpdate(true) { it.copy(filmGrain = 0f) } })
+        DarkroomSlider(label = "Halation", value = params.halation, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(halation = v) } }, onReset = { onUpdate(true) { it.copy(halation = 0f) } })
+        DarkroomSlider(label = "Bloom", value = params.bloom, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(bloom = v) } }, onReset = { onUpdate(true) { it.copy(bloom = 0f) } })
+        DarkroomSlider(label = "Edge Bokeh", value = params.bokeh, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(bokeh = v) } }, onReset = { onUpdate(true) { it.copy(bokeh = 0f) } })
+        DarkroomSlider(label = "Vignette Amount", value = params.vignetteAmount, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(vignetteAmount = v) } }, onReset = { onUpdate(true) { it.copy(vignetteAmount = 0f) } })
+        DarkroomSlider(label = "Vignette Midpoint", value = params.vignetteMidpoint, range = 0f..100f, neutralValue = 50f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(vignetteMidpoint = v) } }, onReset = { onUpdate(true) { it.copy(vignetteMidpoint = 50f) } })
+        DarkroomSlider(label = "Vignette Feather", value = params.vignetteFeather, range = 0f..100f, neutralValue = 50f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(vignetteFeather = v) } }, onReset = { onUpdate(true) { it.copy(vignetteFeather = 50f) } })
     }
 }
 
@@ -494,10 +577,10 @@ fun OpticsPanel(
     onUpdate: (Boolean, (EditParams) -> EditParams) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        DarkroomSlider(label = "Lens Distortion", value = params.lensDistortion, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(lensDistortion = v) } })
-        DarkroomSlider(label = "Chromatic Aberration", value = params.chromaticAberration, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(chromaticAberration = v) } })
+        DarkroomSlider(label = "Lens Distortion", value = params.lensDistortion, range = -100f..100f, onValueChange = { v -> onUpdate(false) { it.copy(lensDistortion = v) } }, onReset = { onUpdate(true) { it.copy(lensDistortion = 0f) } })
+        DarkroomSlider(label = "Chromatic Aberration", value = params.chromaticAberration, range = 0f..100f, valueFormat = { "${it.toInt()}%" }, onValueChange = { v -> onUpdate(false) { it.copy(chromaticAberration = v) } }, onReset = { onUpdate(true) { it.copy(chromaticAberration = 0f) } })
         Text(
-            text = "Applies radial barrel/pincushion & lateral R/B fringe correction during full-resolution native exports.",
+            text = "Applies Brown-Conrady radial barrel/pincushion & lateral R/B fringe correction live in preview and full-resolution export.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -558,6 +641,12 @@ fun CropPanel(
             ) {
                 Text("Flip V", style = MaterialTheme.typography.labelLarge)
             }
+        }
+        OutlinedButton(
+            onClick = { onUpdate(true) { it.copy(crop = CropSettings()) } },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("reset_crop_button"),
+        ) {
+            Text("Reset Crop & Straighten", style = MaterialTheme.typography.labelLarge)
         }
     }
 }

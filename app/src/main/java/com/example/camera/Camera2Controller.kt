@@ -573,7 +573,7 @@ class Camera2Controller(private val context: Context) : SensorEventListener {
             val requests = plan.map { frame ->
                 cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     if (wantJpeg) addTarget(jReader.surface)
-                    if (wantRaw && rReader != null) addTarget(rReader.surface)
+                    if (wantRaw) addTarget(rReader.surface)
                     applySettingsToBuilder(this, settings)
                     if (frame.evOffset != 0f && settings.autoIso && settings.autoShutter && aeRange != null) {
                         val step = (settings.evComp + (frame.evOffset * 3).roundToInt())

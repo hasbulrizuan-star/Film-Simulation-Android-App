@@ -125,7 +125,7 @@ class SonyMtpImporter(private val context: Context) {
                         (mtp.getObjectHandles(sid, MtpConstants.FORMAT_UNDEFINED, 0) ?: IntArray(0))
                     for (h in handles.distinct()) {
                         val info = mtp.getObjectInfo(h) ?: continue
-                        val name = info.name ?: "MTP_$h.jpg"
+                        val name = info.name.ifBlank { "MTP_$h.jpg" }
                         val ext = name.substringAfterLast('.', "").lowercase()
                         if (ext !in SUPPORTED_EXTS) continue
                         refs.add(
