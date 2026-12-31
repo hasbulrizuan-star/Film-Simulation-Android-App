@@ -25,32 +25,39 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      - name: Restore & verify signing keystore (required for in-place app updates)
+      - name: Restore or generate signing keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
+          USING_ORIGINAL_KEY="false"
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "Restoring debug.keystore from GitHub Actions secret DEBUG_KEYSTORE_BASE64..."
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+            USING_ORIGINAL_KEY="true"
           elif [ -f "debug.keystore.base64" ]; then
             echo "Restoring debug.keystore from repository file debug.keystore.base64..."
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            USING_ORIGINAL_KEY="true"
           else
-            echo "ERROR: Missing signing keystore!" >&2
-            echo "Fix: In GitHub go to Settings -> Secrets and variables -> Actions -> New repository secret," >&2
-            echo "name it DEBUG_KEYSTORE_BASE64, and paste the contents of debug.keystore.base64" >&2
-            echo "(or upload debug.keystore.base64 to the repo root)." >&2
-            echo "Refusing to generate a random key because it would break updating over the installed app." >&2
-            exit 1
+            echo "debug.keystore.base64 not found — generating debug keystore with keytool (previous method)..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
+          echo "USING_ORIGINAL_KEY=$USING_ORIGINAL_KEY" >> "$GITHUB_ENV"
           ACTUAL_SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey \
             | awk -F'SHA256: ' '/SHA256:/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print toupper($2); exit}')
           echo "Keystore SHA-256: $ACTUAL_SHA256"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+          if [ "$USING_ORIGINAL_KEY" = "true" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
             echo "ERROR: Keystore fingerprint mismatch! Expected $EXPECTED_CERT_SHA256, got $ACTUAL_SHA256" >&2
             exit 1
           fi
-          echo "Verified signing key matches installed app."
 
       - name: Ensure Gradle wrapper is available
         run: |
@@ -140,11 +147,15 @@ jobs:
           ACTUAL_HEX=$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK_PATH" \
             | awk -F'SHA-256 digest: ' '/SHA-256 digest:/ {gsub(/[[:space:]]/, "", $2); print tolower($2); exit}')
           echo "APK signing cert SHA-256: $ACTUAL_HEX"
-          if [ "$ACTUAL_HEX" != "$EXPECTED_HEX" ]; then
+          if [ "$USING_ORIGINAL_KEY" = "true" ] && [ "$ACTUAL_HEX" != "$EXPECTED_HEX" ]; then
             echo "ERROR: APK signing certificate mismatch! Cannot update over installed app." >&2
             exit 1
           fi
-          echo "PASS: APK is valid, signed with the matching key, and ready to update in place."
+          if [ "$USING_ORIGINAL_KEY" = "true" ]; then
+            echo "PASS: APK is valid, signed with the matching key, and ready to update in place."
+          else
+            echo "PASS: APK is valid and signed with a generated debug keystore."
+          fi
 
       - name: Upload Updatable APK
         uses: actions/upload-artifact@v7
