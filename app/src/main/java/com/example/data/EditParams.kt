@@ -405,6 +405,28 @@ data class ExportConfig(
     val rawDecodeMode: RawDecodeMode = RawDecodeMode.FULL_SENSOR,
 )
 
+enum class CullFlag(val label: String) {
+    UNFLAGGED("Unflagged"),
+    PICK("Pick"),
+    REJECT("Reject"),
+}
+
+enum class BatchFilterMode(val label: String) {
+    ALL("All"),
+    PICKS("Picks"),
+    REJECTED("Rejected"),
+    RAW_ONLY("RAW"),
+    EDITED("Edited"),
+    SELECTED("Selected"),
+}
+
+enum class BatchSortMode(val label: String) {
+    RECENT("Order"),
+    NAME("Name"),
+    RATING("Rating"),
+    ISO("ISO"),
+}
+
 data class PhotoItem(
     val id: String,
     val displayName: String,
@@ -422,7 +444,74 @@ data class PhotoItem(
     val statusBadge: String = "READY",
     val autoDiagnosis: String? = null,
     val autoWbDiagnosis: String? = null,
+    val cullFlag: CullFlag = CullFlag.UNFLAGGED,
+    val starRating: Int = 0,
     val editParams: EditParams = EditParams(),
     val undoStack: List<EditParams> = emptyList(),
     val redoStack: List<EditParams> = emptyList(),
 )
+
+object BatchQueueHelper {
+    fun isEdited(photo: PhotoItem): Boolean {
+        val p = photo.editParams
+        return p.filmSim != FilmSimProfile.NATURAL ||
+            p.customLutName != null ||
+            kotlin.math.abs(p.exposure) > 0.01f ||
+            kotlin.math.abs(p.contrast) > 0.5f ||
+            kotlin.math.abs(p.highlights) > 0.5f ||
+            kotlin.math.abs(p.shadows) > 0.5f ||
+            kotlin.math.abs(p.whites) > 0.5f ||
+            kotlin.math.abs(p.blacks) > 0.5f ||
+            kotlin.math.abs(p.warmth) > 0.5f ||
+            kotlin.math.abs(p.tint) > 0.5f ||
+            kotlin.math.abs(p.vibrance) > 0.5f ||
+            kotlin.math.abs(p.saturation) > 0.5f ||
+            p.blackAndWhite ||
+            p.pureDenoise > 0.5f ||
+            p.pureDetail > 0.5f ||
+            p.masks.isNotEmpty() ||
+            photo.undoStack.isNotEmpty()
+    }
+
+    fun filterAndSort(
+        photos: List<PhotoItem>,
+        selectedIds: Set<String>,
+        filter: BatchFilterMode,
+        sort: BatchSortMode,
+    ): List<PhotoItem> {
+        val filtered = when (filter) {
+            BatchFilterMode.ALL -> photos
+            BatchFilterMode.PICKS -> photos.filter { it.cullFlag == CullFlag.PICK }
+            BatchFilterMode.REJECTED -> photos.filter { it.cullFlag == CullFlag.REJECT }
+            BatchFilterMode.RAW_ONLY -> photos.filter { it.isRaw }
+            BatchFilterMode.EDITED -> photos.filter { isEdited(it) }
+            BatchFilterMode.SELECTED -> photos.filter { it.id in selectedIds }
+        }
+        return when (sort) {
+            BatchSortMode.RECENT -> filtered
+            BatchSortMode.NAME -> filtered.sortedBy { it.displayName.lowercase() }
+            BatchSortMode.RATING -> filtered.sortedWith(
+                compareByDescending<PhotoItem> { it.starRating }
+                    .thenByDescending { it.cullFlag == CullFlag.PICK }
+                    .thenBy { it.displayName.lowercase() },
+            )
+            BatchSortMode.ISO -> filtered.sortedWith(
+                compareByDescending<PhotoItem> { it.iso }
+                    .thenBy { it.displayName.lowercase() },
+            )
+        }
+    }
+
+    fun countByFilter(
+        photos: List<PhotoItem>,
+        selectedIds: Set<String>,
+        filter: BatchFilterMode,
+    ): Int = when (filter) {
+        BatchFilterMode.ALL -> photos.size
+        BatchFilterMode.PICKS -> photos.count { it.cullFlag == CullFlag.PICK }
+        BatchFilterMode.REJECTED -> photos.count { it.cullFlag == CullFlag.REJECT }
+        BatchFilterMode.RAW_ONLY -> photos.count { it.isRaw }
+        BatchFilterMode.EDITED -> photos.count { isEdited(it) }
+        BatchFilterMode.SELECTED -> photos.count { it.id in selectedIds }
+    }
+}

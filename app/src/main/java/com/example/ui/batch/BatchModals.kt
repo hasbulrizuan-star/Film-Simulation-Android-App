@@ -3,6 +3,8 @@ package com.example.ui.batch
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,7 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -32,7 +37,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.CopyField
 import com.example.data.CopySettingsMask
@@ -43,11 +50,14 @@ import com.example.data.ResizePreset
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.ZincBorder
 import com.example.ui.theme.ZincSurface
+import com.example.ui.theme.ZincSurfaceElevated
 
 @Composable
 fun CopySettingsModal(
     initialMask: CopySettingsMask,
+    sourceSummary: String? = null,
     onDismiss: () -> Unit,
     onConfirmCopy: (CopySettingsMask) -> Unit,
 ) {
@@ -62,13 +72,28 @@ fun CopySettingsModal(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (!sourceSummary.isNullOrBlank()) {
+                    Text(
+                        text = "From: $sourceSummary",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = AmberPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ZincSurfaceElevated)
+                            .border(1.dp, ZincBorder, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                }
                 Text(
                     "Persisted automatically in DataStore. Masks deep-clone safely.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(4.dp))
-                // Quick presets: All, Look, Tone, WB only, None
+                // Quick presets with accessible 48dp touch targets
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val presets = listOf(
                         "All" to CopySettingsMask.PRESET_ALL,
@@ -80,7 +105,7 @@ fun CopySettingsModal(
                     items(presets) { (label, fields) ->
                         OutlinedButton(
                             onClick = { selected = fields },
-                            modifier = Modifier.height(40.dp),
+                            modifier = Modifier.height(48.dp),
                         ) {
                             Text(label, style = MaterialTheme.typography.labelSmall)
                         }
@@ -125,19 +150,23 @@ fun CopySettingsModal(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BatchExportModal(
     initialConfig: ExportConfig,
     photoCount: Int,
+    scopeLabel: String = if (photoCount == 1) "1 photo" else "$photoCount photos",
+    sampleFileName: String? = null,
     onDismiss: () -> Unit,
     onStartExport: (ExportConfig) -> Unit,
 ) {
     var config by remember { mutableStateOf(initialConfig) }
+    val previewBase = sampleFileName?.substringBeforeLast('.')?.ifBlank { "IMG_0001" } ?: "IMG_0001"
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = ZincSurface,
-        title = { Text("Batch Export ($photoCount photo(s))", style = MaterialTheme.typography.titleMedium) },
+        title = { Text("Batch Export ($scopeLabel)", style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -148,8 +177,19 @@ fun BatchExportModal(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Text(
+                    text = "Output: DCIM/FilmSim/${previewBase}_filmsim.${config.format.extension}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberPrimary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ZincSurfaceElevated)
+                        .border(1.dp, ZincBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
                 Text("Format", style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExportFormat.entries.forEach { fmt ->
                         FilterChip(
                             selected = config.format == fmt,

@@ -37,10 +37,13 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.WbAuto
+import java.util.Locale
+import kotlin.math.abs
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,6 +105,7 @@ fun EditorScreen(
     onUpdateParams: (Boolean, (EditParams) -> EditParams) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    onJumpToUndoStep: (Int) -> Unit = {},
     onReset: () -> Unit,
     onAutoEdit: () -> Unit,
     onAutoWb: () -> Unit,
@@ -127,6 +131,7 @@ fun EditorScreen(
     var showClippingOverlay by remember { mutableStateOf(false) }
     var isCanvasExpanded by remember { mutableStateOf(false) }
     var showExifDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
     var exifInfo by remember(active?.id) { mutableStateOf<PhotoExifInfo?>(null) }
 
     BackHandler(enabled = isCanvasExpanded) {
@@ -369,6 +374,18 @@ fun EditorScreen(
                                 Icons.Default.Info,
                                 contentDescription = "Photo Info and EXIF",
                                 tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { showHistoryDialog = true },
+                            enabled = active.undoStack.isNotEmpty(),
+                            modifier = Modifier.testTag("editor_history_button"),
+                        ) {
+                            Icon(
+                                Icons.Default.History,
+                                contentDescription = "Edit History",
+                                tint = if (active.undoStack.isNotEmpty()) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.30f),
                                 modifier = Modifier.size(19.dp),
                             )
                         }
@@ -650,4 +667,122 @@ fun EditorScreen(
             onDismiss = { showExifDialog = false },
         )
     }
+
+    if (showHistoryDialog && active != null) {
+        EditHistoryDialog(
+            currentParams = active.editParams,
+            undoStack = active.undoStack,
+            onJumpBack = { stepsBack ->
+                showHistoryDialog = false
+                onJumpToUndoStep(stepsBack)
+            },
+            onDismiss = { showHistoryDialog = false },
+        )
+    }
+}
+
+internal fun summarizeEditParams(params: EditParams): String {
+    val parts = mutableListOf<String>()
+    parts += if (params.filmSim == com.example.data.FilmSimProfile.NATURAL) "Natural" else params.filmSim.shortName
+    if (abs(params.exposure) > 0.01f) {
+        val sign = if (params.exposure > 0f) "+" else ""
+        parts += "${sign}${String.format(Locale.US, "%.2f", params.exposure)} EV"
+    }
+    val wbParts = mutableListOf<String>()
+    if (abs(params.warmth) >= 1f) {
+        wbParts += "W${if (params.warmth > 0f) "+" else ""}${params.warmth.toInt()}"
+    }
+    if (abs(params.tint) >= 1f) {
+        wbParts += "T${if (params.tint > 0f) "+" else ""}${params.tint.toInt()}"
+    }
+    if (wbParts.isNotEmpty()) parts += wbParts.joinToString(" ")
+    if (params.masks.isNotEmpty()) {
+        parts += "${params.masks.size} mask${if (params.masks.size == 1) "" else "s"}"
+    }
+    return parts.joinToString(" • ")
+}
+
+@Composable
+private fun EditHistoryDialog(
+    currentParams: EditParams,
+    undoStack: List<EditParams>,
+    onJumpBack: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ZincSurface,
+        title = { Text("Edit History") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = AmberContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Text(
+                            text = "Current",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AmberPrimary,
+                        )
+                        Text(
+                            text = summarizeEditParams(currentParams),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmberOnContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                undoStack.asReversed().forEachIndexed { idx, snapshot ->
+                    val stepsBack = idx + 1
+                    Surface(
+                        onClick = { onJumpBack(stepsBack) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = ZincSurfaceElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("history_step_$stepsBack"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (stepsBack == 1) "1 step back" else "$stepsBack steps back",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = summarizeEditParams(snapshot),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = "Restore",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }

@@ -39,6 +39,8 @@ object AutoEditEngine {
 
     enum class SceneType(val label: String) {
         PORTRAIT("Portrait"),
+        SUNSET("Sunset / Golden Hour"),
+        LOW_KEY("Low-Key / Spotlight"),
         FOLIAGE("Foliage"),
         BLUE_SKY("Blue Sky"),
         WARM_SCENE("Warm Scene"),
@@ -74,18 +76,21 @@ object AutoEditEngine {
         val projectedSkinSrgb: Float?,
         val diagnosis: String,
     ) {
-        fun applyTo(base: EditParams): EditParams = base.copy(
-            exposure = exposure,
-            contrast = contrast,
-            highlights = highlights,
-            shadows = shadows,
-            whites = whites,
-            blacks = blacks,
-            clarity = clarity,
-            vibrance = vibrance,
-            saturation = saturation,
-            dehaze = dehaze,
-        )
+        fun applyTo(base: EditParams, strength01: Float = 1f): EditParams {
+            val s = strength01.coerceIn(0f, 1f)
+            return base.copy(
+                exposure = base.exposure + (exposure - base.exposure) * s,
+                contrast = base.contrast + (contrast - base.contrast) * s,
+                highlights = base.highlights + (highlights - base.highlights) * s,
+                shadows = base.shadows + (shadows - base.shadows) * s,
+                whites = base.whites + (whites - base.whites) * s,
+                blacks = base.blacks + (blacks - base.blacks) * s,
+                clarity = base.clarity + (clarity - base.clarity) * s,
+                vibrance = base.vibrance + (vibrance - base.vibrance) * s,
+                saturation = base.saturation + (saturation - base.saturation) * s,
+                dehaze = base.dehaze + (dehaze - base.dehaze) * s,
+            )
+        }
     }
 
     fun analyzeBitmap(bitmap: Bitmap): AutoEditResult {
@@ -124,12 +129,18 @@ object AutoEditEngine {
         var greenFoliageCount = 0
         var blueSkyCount = 0
         var warmCount = 0
+        var sunsetSkyCount = 0
+        var upperHalfCount = 0
+        var upperLumaSum = 0.0
+        var lowerHalfCount = 0
+        var lowerLumaSum = 0.0
         var vividCount = 0
         var borderLumaSum = 0f
         var borderCount = 0
 
         for (y in 0 until height) {
             val isBorder = y < height * 0.16f || y > height * 0.84f
+            val isUpper = y < height * 0.55f
             for (x in 0 until width) {
                 val i = y * width + x
                 val r = linearRgb[i * 3].let { if (it.isFinite()) it else 0f }.coerceAtLeast(0f)
@@ -145,6 +156,13 @@ object AutoEditEngine {
                     borderLumaSum += l
                     borderCount++
                 }
+                if (isUpper) {
+                    upperHalfCount++
+                    upperLumaSum += l
+                } else {
+                    lowerHalfCount++
+                    lowerLumaSum += l
+                }
 
                 val sr = LinearMath.linearToSrgb(r)
                 val sg = LinearMath.linearToSrgb(g)
@@ -152,9 +170,13 @@ object AutoEditEngine {
                 val hsl = LinearMath.rgbToHsl(sr, sg, sb)
                 if (hsl[1] > 0.20f) {
                     if (hsl[0] in 75f..165f) greenFoliageCount++
-                    if (hsl[0] in 185f..250f && y < height * 0.55f) blueSkyCount++
+                    if (hsl[0] in 185f..250f && isUpper) blueSkyCount++
                     if (hsl[0] in 15f..55f) warmCount++
                     if (hsl[1] > 0.58f) vividCount++
+                }
+                // Sunset / Golden Hour sky: strong red/orange/gold/magenta hues in upper half
+                if (isUpper && l > 0.08f && hsl[1] > 0.34f && (hsl[0] in 0f..56f || hsl[0] >= 318f)) {
+                    sunsetSkyCount++
                 }
             }
         }
@@ -164,9 +186,12 @@ object AutoEditEngine {
         val p15 = sortedLumas[(n * 0.15f).toInt().coerceIn(0, n - 1)]
         val p50 = sortedLumas[(n * 0.50f).toInt().coerceIn(0, n - 1)]
         val p85 = sortedLumas[(n * 0.85f).toInt().coerceIn(0, n - 1)]
+        val p95 = sortedLumas[(n * 0.95f).toInt().coerceIn(0, n - 1)]
         val p98 = sortedLumas[(n * 0.98f).toInt().coerceIn(0, n - 1)]
         val logAvgL = LinearMath.logAverageLuminance(lumas)
         val borderMean = if (borderCount > 0) borderLumaSum / borderCount else p50
+        val upperMean = if (upperHalfCount > 0) (upperLumaSum / upperHalfCount).toFloat() else p50
+        val lowerMean = if (lowerHalfCount > 0) (lowerLumaSum / lowerHalfCount).toFloat() else p50
 
         // 20x20 spatial grid for face-cluster finding AND dark-object anchoring
         val grid = 20
@@ -310,8 +335,15 @@ object AutoEditEngine {
         var skinToneBand: SkinToneBand? = null
         var projectedSkinSrgb: Float? = null
 
+        val isSunset = upperHalfCount > 0 &&
+            sunsetSkyCount > upperHalfCount * 0.34f &&
+            upperMean > max(lowerMean * 1.35f, 0.10f)
+        val isLowKey = p50 < 0.08f && p95 >= 0.42f && !isSunset
+
         val sceneType = when {
             faceDetected -> SceneType.PORTRAIT
+            isSunset -> SceneType.SUNSET
+            isLowKey -> SceneType.LOW_KEY
             p50 < 0.06f && p85 < 0.25f -> SceneType.NIGHT
             p50 > 0.45f && p85 > 0.68f && p15 > 0.15f -> SceneType.HIGH_KEY
             borderMean > p50 * 1.9f && p50 < 0.22f -> SceneType.BACKLIT
@@ -419,57 +451,97 @@ object AutoEditEngine {
             val keyL = (logAvgL * 0.55f + p50 * 0.45f).coerceAtLeast(0.012f)
             val targetMidLinear = when (sceneType) {
                 SceneType.NIGHT -> 0.050f // Keep night moody, don't lift sky into muddy gray
-                SceneType.HIGH_KEY -> 0.62f // Keep snow crisp white!
+                SceneType.LOW_KEY -> 0.075f // Protect dramatic stage/spotlight contrast
+                SceneType.SUNSET -> 0.135f // Protect rich orange/gold skies from bleaching
+                SceneType.HIGH_KEY -> 0.62f // Keep snow crisp white
                 SceneType.BACKLIT -> 0.24f
                 SceneType.BLUE_SKY -> 0.22f
-                else -> 0.21f
+                else -> 0.20f
             }
             val rawEv = log2((targetMidLinear / keyL).coerceIn(0.25f, 4.0f))
             exposureEv = when (sceneType) {
                 SceneType.HIGH_KEY -> rawEv.coerceIn(-0.45f, 0.55f)
                 SceneType.NIGHT -> rawEv.coerceIn(-0.35f, 0.90f)
+                SceneType.LOW_KEY -> rawEv.coerceIn(-0.30f, 0.45f)
+                SceneType.SUNSET -> rawEv.coerceIn(-0.55f, 0.35f)
                 else -> rawEv.coerceIn(-1.45f, 1.75f)
             }
+
+            // Detect already-balanced general frames so Auto doesn't aggressively alter well-shot images
+            val isAlreadyBalanced = sceneType == SceneType.GENERAL &&
+                abs(exposureEv) < 0.12f && p98 < 0.96f && p15 > 0.04f
 
             val projP98 = p98 * 2f.pow(exposureEv)
             highlights = when {
                 sceneType == SceneType.NIGHT -> -55f
+                sceneType == SceneType.LOW_KEY -> -48f
+                sceneType == SceneType.SUNSET -> if (projP98 > 0.85f) -46f else -28f
                 sceneType == SceneType.HIGH_KEY -> -18f
+                isAlreadyBalanced -> -6f
                 projP98 > 1.15f -> -64f
                 projP98 > 0.90f -> -38f
-                else -> -12f
+                else -> -10f
             }
-            shadows = when (sceneType) {
-                SceneType.BACKLIT -> 52f
-                SceneType.NIGHT -> 28f
-                SceneType.HIGH_KEY -> 10f
-                else -> if (p15 < 0.04f) 32f else 18f
+            shadows = when {
+                sceneType == SceneType.BACKLIT -> 46f
+                sceneType == SceneType.NIGHT -> 24f
+                sceneType == SceneType.LOW_KEY -> 10f
+                sceneType == SceneType.SUNSET -> 16f // Keep foreground silhouettes moody, not washed gray
+                sceneType == SceneType.HIGH_KEY -> 8f
+                isAlreadyBalanced -> 4f
+                else -> if (p15 < 0.04f) 28f else 12f
             }
             whites = when {
                 sceneType == SceneType.HIGH_KEY -> 12f
-                projP98 < 0.82f -> 22f
-                else -> 8f
+                sceneType == SceneType.SUNSET || sceneType == SceneType.LOW_KEY -> 0f
+                isAlreadyBalanced -> 0f
+                projP98 < 0.80f -> 18f
+                else -> 6f
             }
-            contrast = when (sceneType) {
-                SceneType.HIGH_KEY -> 8f
-                SceneType.NIGHT -> 14f
-                else -> 18f
-            }
-            clarity = when (sceneType) {
-                SceneType.FOLIAGE, SceneType.BLUE_SKY -> 18f
-                SceneType.HIGH_KEY -> 10f
+            contrast = when {
+                sceneType == SceneType.HIGH_KEY -> 8f
+                sceneType == SceneType.LOW_KEY -> 16f
+                sceneType == SceneType.SUNSET -> 18f
+                sceneType == SceneType.NIGHT -> 14f
+                isAlreadyBalanced -> 4f
                 else -> 14f
             }
-            vibrance = when (sceneType) {
-                SceneType.VIVID -> 8f
-                SceneType.FOLIAGE, SceneType.BLUE_SKY -> 22f
-                else -> 18f
+            clarity = when {
+                sceneType == SceneType.FOLIAGE || sceneType == SceneType.BLUE_SKY -> 16f
+                sceneType == SceneType.SUNSET -> 8f
+                sceneType == SceneType.HIGH_KEY || sceneType == SceneType.LOW_KEY -> 8f
+                isAlreadyBalanced -> 4f
+                else -> 10f
             }
-            dehaze = when (sceneType) {
-                SceneType.BLUE_SKY, SceneType.FOLIAGE -> 14f
-                SceneType.HIGH_KEY -> 4f
-                SceneType.NIGHT -> 6f
-                else -> 8f
+            vibrance = when {
+                sceneType == SceneType.VIVID -> 6f
+                sceneType == SceneType.SUNSET -> 10f
+                sceneType == SceneType.FOLIAGE || sceneType == SceneType.BLUE_SKY -> 20f
+                isAlreadyBalanced -> 6f
+                else -> 14f
+            }
+            dehaze = when {
+                sceneType == SceneType.BLUE_SKY || sceneType == SceneType.FOLIAGE -> 14f
+                sceneType == SceneType.SUNSET -> 6f
+                sceneType == SceneType.HIGH_KEY || sceneType == SceneType.LOW_KEY -> 4f
+                sceneType == SceneType.NIGHT -> 6f
+                isAlreadyBalanced -> 2f
+                else -> 6f
+            }
+        }
+
+        // Dynamic highlight-clip guard: ensure Auto never blows out top 2% highlights above 0.98 linear
+        if (!faceDetected && sceneType != SceneType.HIGH_KEY) {
+            var guardIter = 0
+            while (guardIter < 8) {
+                val simP98 = simulateToneLuma(p98, exposureEv, 0f, shadows, highlights, whites, contrast)
+                if (simP98 <= 0.98f) break
+                if (highlights > -80f) {
+                    highlights = (highlights - 12f).coerceAtLeast(-80f)
+                } else {
+                    exposureEv = (exposureEv - 0.12f).coerceAtLeast(-1.45f)
+                }
+                guardIter++
             }
         }
 
@@ -491,7 +563,7 @@ object AutoEditEngine {
 
         blacks = when {
             sceneType == SceneType.HIGH_KEY -> if (p02 * 2f.pow(exposureEv) > 0.06f) -10f else 0f
-            sceneType == SceneType.NIGHT -> 0f
+            sceneType == SceneType.NIGHT || sceneType == SceneType.LOW_KEY -> 0f
             darkAnchorFound -> {
                 val protectDeepSkin = skinToneBand == SkinToneBand.DEEP
                 val simDark0 = simulateToneLuma(lowestDarkCluster, exposureEv, 0f, shadows, highlights, whites, contrast)

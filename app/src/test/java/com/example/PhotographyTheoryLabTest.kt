@@ -231,6 +231,136 @@ class PhotographyTheoryLabTest {
         assertEquals("PureRAW must not spike luminance on saturated edges", origL, newL, 0.005f)
     }
 
+    @Test
+    fun `sunset and golden hour scenes stay rich and moody without bleached skies`() {
+        val w = 80; val h = 80
+        val sunset = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                if (y < 44) {
+                    // Rich warm orange/gold upper sky
+                    val grad = 1f - (y / 44f) * 0.35f
+                    sunset[p] = 0.85f * grad; sunset[p + 1] = 0.30f * grad; sunset[p + 2] = 0.08f * grad
+                } else {
+                    // Dark foreground silhouette
+                    sunset[p] = 0.025f; sunset[p + 1] = 0.020f; sunset[p + 2] = 0.025f
+                }
+            }
+        }
+        val ae = AutoEditEngine.analyzeLinear(sunset, w, h)
+        assertEquals(AutoEditEngine.SceneType.SUNSET, ae.sceneType)
+        assertTrue("Sunset EV must not bleach sky, got ${ae.exposure}", ae.exposure <= 0.35f)
+        assertTrue("Sunset must recover highlights, got ${ae.highlights}", ae.highlights <= -28f)
+        assertEquals("Sunset must keep whites neutral", 0f, ae.whites, 1e-4f)
+        assertTrue("Sunset must keep silhouettes moody, got shadows=${ae.shadows}", ae.shadows <= 20f)
+    }
+
+    @Test
+    fun `low-key spotlight scenes preserve dark drama and protect bright subject highlights`() {
+        val w = 80; val h = 80
+        val buf = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val inSpot = hypot(x - 40f, y - 40f) < 15f // ~8.8% bright spotlight -> pushes p95 >= 0.42
+                if (inSpot) {
+                    buf[p] = 0.65f; buf[p + 1] = 0.68f; buf[p + 2] = 0.72f
+                } else {
+                    buf[p] = 0.015f; buf[p + 1] = 0.015f; buf[p + 2] = 0.020f
+                }
+            }
+        }
+        val ae = AutoEditEngine.analyzeLinear(buf, w, h)
+        assertEquals(AutoEditEngine.SceneType.LOW_KEY, ae.sceneType)
+        assertTrue("Low-key EV must stay restrained, got ${ae.exposure}", ae.exposure <= 0.45f)
+        assertTrue("Low-key must protect spotlight highlights, got ${ae.highlights}", ae.highlights <= -48f)
+        assertEquals("Low-key must not crush blacks", 0f, ae.blacks, 1e-4f)
+    }
+
+    @Test
+    fun `already balanced general scene receives subtle restraint and highlight clip guard caps p98`() {
+        val w = 80; val h = 80
+        // Balanced neutral textured frame (p50 ~ 0.20, p15 > 0.04, p98 < 0.96)
+        val balanced = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val v = 0.10f + 0.20f * (y.toFloat() / h) + 0.02f * sin(x * 0.3f)
+                balanced[p] = v; balanced[p + 1] = v; balanced[p + 2] = v
+            }
+        }
+        val balAe = AutoEditEngine.analyzeLinear(balanced, w, h)
+        assertEquals(AutoEditEngine.SceneType.GENERAL, balAe.sceneType)
+        assertTrue("Balanced EV should be minimal, got ${balAe.exposure}", abs(balAe.exposure) <= 0.15f)
+        assertTrue("Balanced contrast should stay subtle, got ${balAe.contrast}", balAe.contrast <= 8f)
+        assertTrue("Balanced shadows should stay subtle, got ${balAe.shadows}", balAe.shadows <= 8f)
+        assertEquals("Balanced whites should remain 0", 0f, balAe.whites, 1e-4f)
+
+        // Bright specular frame where p98 is high (1.15) while median is moderate (0.14)
+        val highContrast = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val p = (y * w + x) * 3
+                val isBright = y < 12 && x < 24 // ~4.5% bright sky/specular patch
+                val v = if (isBright) 1.15f else 0.14f
+                highContrast[p] = v; highContrast[p + 1] = v; highContrast[p + 2] = v
+            }
+        }
+        val hcAe = AutoEditEngine.analyzeLinear(highContrast, w, h)
+        val simP98 = LinearMath.applyContrast(
+            LinearMath.applyZoneTone(
+                lIn = 1.15f * 2f.pow(hcAe.exposure),
+                blacksNorm = 0f,
+                shadowsNorm = hcAe.shadows / 100f,
+                highlightsNorm = hcAe.highlights / 100f,
+                whitesNorm = hcAe.whites / 100f,
+            ),
+            hcAe.contrast / 100f,
+        )
+        assertTrue("Highlight-clip guard must keep simulated p98 safe, got $simP98", simP98 <= 1.00f)
+    }
+
+    @Test
+    fun `AutoEditResult applyTo blends smoothly across 0 50 and 100 percent strength`() {
+        val base = EditParams(exposure = 0.2f, contrast = 10f, shadows = 0f, highlights = 0f)
+        val ae = AutoEditEngine.AutoEditResult(
+            exposure = 1.0f,
+            contrast = 30f,
+            highlights = -40f,
+            shadows = 20f,
+            whites = 10f,
+            blacks = -12f,
+            clarity = 16f,
+            vibrance = 14f,
+            saturation = 4f,
+            dehaze = 8f,
+            faceDetected = false,
+            faceState = AutoEditEngine.FaceExposureState.NONE,
+            skinToneBand = null,
+            sceneType = AutoEditEngine.SceneType.GENERAL,
+            darkAnchorFound = false,
+            projectedSkinSrgb = null,
+            diagnosis = "Test",
+        )
+        val s0 = ae.applyTo(base, 0f)
+        assertEquals(base.exposure, s0.exposure, 1e-4f)
+        assertEquals(base.contrast, s0.contrast, 1e-4f)
+        assertEquals(base.highlights, s0.highlights, 1e-4f)
+
+        val s50 = ae.applyTo(base, 0.5f)
+        assertEquals(0.6f, s50.exposure, 1e-4f)
+        assertEquals(20f, s50.contrast, 1e-4f)
+        assertEquals(-20f, s50.highlights, 1e-4f)
+        assertEquals(10f, s50.shadows, 1e-4f)
+        assertEquals(-6f, s50.blacks, 1e-4f)
+
+        val s100 = ae.applyTo(base, 1f)
+        assertEquals(1.0f, s100.exposure, 1e-4f)
+        assertEquals(30f, s100.contrast, 1e-4f)
+        assertEquals(-40f, s100.highlights, 1e-4f)
+    }
+
     private fun makePortrait(
         w: Int,
         h: Int,

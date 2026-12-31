@@ -231,6 +231,7 @@ class FilmSimCrashRegressionTest {
         composeRule.onNodeWithTag("batch_export_modal_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("batch_copy_settings_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("batch_paste_settings_button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("batch_sync_active_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("batch_save_recipe_button").assertIsNotEnabled()
         composeRule.onNodeWithTag("nav_editor").performClick()
         composeRule.waitForIdle()

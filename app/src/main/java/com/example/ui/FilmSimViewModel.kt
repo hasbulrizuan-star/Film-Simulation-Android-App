@@ -10,6 +10,7 @@ import com.example.FilmSimApp
 import com.example.camera.CameraManualSettings
 import com.example.data.CopyField
 import com.example.data.CopySettingsMask
+import com.example.data.CullFlag
 import com.example.data.EditParams
 import com.example.data.EditParamsSerializer
 import com.example.data.ExportConfig
@@ -74,6 +75,7 @@ data class EditorUiState(
     val copiedParams: EditParams? = null,
     val statusToast: String? = null,
     val isBatchBusy: Boolean = false,
+    val batchBusyLabel: String? = null,
     val cameraSettings: CameraManualSettings = CameraManualSettings(),
     val sonyStatus: String = "Ready — connect to Sony a6400 hotspot or USB",
     val sonySearching: Boolean = false,
@@ -239,6 +241,34 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun jumpToUndoStep(stepsBack: Int) {
+        if (stepsBack <= 0) return
+        var changed: PhotoItem? = null
+        _uiState.update { state ->
+            val photos = state.photos.map { item ->
+                if (item.id == state.activePhotoId && stepsBack <= item.undoStack.size) {
+                    val targetIndex = item.undoStack.size - stepsBack
+                    val targetParams = item.undoStack[targetIndex].deepCopy()
+                    val newUndo = item.undoStack.subList(0, targetIndex).toList()
+                    // States newer than targetIndex become redoable in LIFO pop order
+                    val movedToRedo = (item.undoStack.subList(targetIndex + 1, item.undoStack.size) + item.editParams.deepCopy()).reversed()
+                    val newRedo = (item.redoStack + movedToRedo).takeLast(30)
+                    item.copy(
+                        editParams = targetParams,
+                        undoStack = newUndo,
+                        redoStack = newRedo,
+                    ).also { changed = it }
+                } else item
+            }
+            state.copy(photos = photos)
+        }
+        changed?.let {
+            triggerRender(it.editParams, debounceMs = 0L)
+            persistEdit(it)
+            showToast("Jumped back $stepsBack step(s)")
+        }
+    }
+
     fun resetActiveEdits() {
         updateActiveParams(pushUndo = true) { EditParams() }
         showToast("Reset to linear neutral")
@@ -300,12 +330,15 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val targets = targetBatchPhotos(onlySelected)
         if (targets.isEmpty()) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isBatchBusy = true) }
+            _uiState.update { it.copy(isBatchBusy = true, batchBusyLabel = "Auto Edit 0/${targets.size}…") }
             try {
                 val updatedMap = HashMap<String, Pair<EditParams, String>>()
                 withContext(Dispatchers.Default) {
-                    for (p in targets) {
-                        val bmp = loadPreviewBitmap(p) ?: continue
+                    targets.forEachIndexed { index, p ->
+                        _uiState.update {
+                            it.copy(batchBusyLabel = "Auto Edit ${index + 1}/${targets.size} • ${p.displayName}")
+                        }
+                        val bmp = loadPreviewBitmap(p) ?: return@forEachIndexed
                         val res = AutoEditEngine.analyzeBitmap(bmp)
                         updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
                     }
@@ -330,7 +363,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
             } catch (t: Throwable) {
                 showToast("Batch Auto failed: ${t.message ?: "error"}")
             } finally {
-                _uiState.update { it.copy(isBatchBusy = false) }
+                _uiState.update { it.copy(isBatchBusy = false, batchBusyLabel = null) }
             }
         }
     }
@@ -339,12 +372,15 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val targets = targetBatchPhotos(onlySelected)
         if (targets.isEmpty()) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isBatchBusy = true) }
+            _uiState.update { it.copy(isBatchBusy = true, batchBusyLabel = "Auto WB 0/${targets.size}…") }
             try {
                 val updatedMap = HashMap<String, Pair<EditParams, String>>()
                 withContext(Dispatchers.Default) {
-                    for (p in targets) {
-                        val bmp = loadPreviewBitmap(p) ?: continue
+                    targets.forEachIndexed { index, p ->
+                        _uiState.update {
+                            it.copy(batchBusyLabel = "Auto WB ${index + 1}/${targets.size} • ${p.displayName}")
+                        }
+                        val bmp = loadPreviewBitmap(p) ?: return@forEachIndexed
                         val res = AutoWbEngine.analyzeBitmap(bmp)
                         updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
                     }
@@ -357,6 +393,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
                                 undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
                                 editParams = pair.first,
                                 autoWbDiagnosis = pair.second,
+                                statusBadge = if (p.statusBadge == "NEW" || p.statusBadge == "READY" || p.statusBadge == "RAW") "WB" else p.statusBadge,
                             ) else p
                         },
                         statusToast = "Auto WB balanced ${updatedMap.size} photo(s)",
@@ -368,7 +405,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
             } catch (t: Throwable) {
                 showToast("Batch Auto WB failed: ${t.message ?: "error"}")
             } finally {
-                _uiState.update { it.copy(isBatchBusy = false) }
+                _uiState.update { it.copy(isBatchBusy = false, batchBusyLabel = null) }
             }
         }
     }
@@ -454,10 +491,141 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun selectIds(ids: Set<String>) {
+        _uiState.update { it.copy(selectedBatchIds = ids) }
+    }
+
+    fun selectPicks() {
+        _uiState.update { state ->
+            val picks = state.photos.filter { it.cullFlag == CullFlag.PICK }.map { it.id }.toSet()
+            state.copy(
+                selectedBatchIds = picks,
+                statusToast = if (picks.isEmpty()) "No picked photos yet" else "Selected ${picks.size} picked photo(s)",
+            )
+        }
+    }
+
+    fun cyclePhotoCullFlag(photoId: String) {
+        _uiState.update { state ->
+            state.copy(
+                photos = state.photos.map { p ->
+                    if (p.id == photoId) {
+                        val next = when (p.cullFlag) {
+                            CullFlag.UNFLAGGED -> CullFlag.PICK
+                            CullFlag.PICK -> CullFlag.REJECT
+                            CullFlag.REJECT -> CullFlag.UNFLAGGED
+                        }
+                        p.copy(cullFlag = next)
+                    } else p
+                },
+            )
+        }
+    }
+
+    fun setPhotoStarRating(photoId: String, rating: Int) {
+        val clamped = rating.coerceIn(0, 5)
+        _uiState.update { state ->
+            state.copy(
+                photos = state.photos.map { p ->
+                    if (p.id == photoId) {
+                        val nextRating = if (p.starRating == clamped) 0 else clamped
+                        p.copy(starRating = nextRating)
+                    } else p
+                },
+            )
+        }
+    }
+
+    fun syncActiveToSelected(mask: CopySettingsMask = copyMask.value) {
+        val state = _uiState.value
+        val active = state.activePhoto ?: return
+        val targets = state.selectedBatchIds - active.id
+        if (targets.isEmpty()) {
+            showToast("Select other photos in Batch to sync from ${active.displayName}")
+            return
+        }
+        val src = active.editParams
+        _uiState.update { st ->
+            st.copy(
+                copiedParams = src.deepCopy(),
+                photos = st.photos.map { p ->
+                    if (p.id in targets) {
+                        p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = SelectiveCopyPaste.apply(src, p.editParams, mask),
+                            statusBadge = "SYNCED",
+                        )
+                    } else p
+                },
+                statusToast = "Synced ${mask.fields.size} group(s) from ${active.displayName} to ${targets.size} photo(s)",
+            )
+        }
+    }
+
+    fun resetSelectedBatch() {
+        val targets = _uiState.value.selectedBatchIds
+        if (targets.isEmpty()) return
+        _uiState.update { state ->
+            state.copy(
+                photos = state.photos.map { p ->
+                    if (p.id in targets) {
+                        p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = EditParams(),
+                            autoDiagnosis = null,
+                            autoWbDiagnosis = null,
+                            statusBadge = if (p.isRaw) "RAW" else "RESET",
+                        )
+                    } else p
+                },
+                statusToast = "Reset edits on ${targets.size} photo(s)",
+            )
+        }
+        _uiState.value.activePhoto?.let { if (it.id in targets) triggerRender(it.editParams, debounceMs = 0L) }
+    }
+
+    fun removeSelectedBatch() {
+        val ids = _uiState.value.selectedBatchIds.toList()
+        if (ids.isEmpty()) return
+        for (id in ids) {
+            removePhoto(id)
+        }
+        _uiState.update { it.copy(selectedBatchIds = emptySet(), statusToast = "Removed ${ids.size} photo(s)") }
+    }
+
+    fun removeRejectedBatch() {
+        val rejectedIds = _uiState.value.photos.filter { it.cullFlag == CullFlag.REJECT }.map { it.id }
+        if (rejectedIds.isEmpty()) return
+        for (id in rejectedIds) {
+            removePhoto(id)
+        }
+        _uiState.update { it.copy(statusToast = "Cleared ${rejectedIds.size} rejected photo(s)") }
+    }
+
     fun applyRecipe(recipe: SavedRecipeEntity) {
         val decoded = EditParamsSerializer.fromJson(recipe.paramsJson) ?: return
-        updateActiveParams(pushUndo = true) { decoded.deepCopy() }
-        showToast("Applied recipe \"${recipe.name}\"")
+        val state = _uiState.value
+        val targets = if (state.selectedBatchIds.isNotEmpty()) {
+            state.selectedBatchIds
+        } else {
+            state.activePhoto?.id?.let(::setOf).orEmpty()
+        }
+        if (targets.isEmpty()) return
+        _uiState.update { st ->
+            st.copy(
+                photos = st.photos.map { p ->
+                    if (p.id in targets) {
+                        p.copy(
+                            undoStack = (p.undoStack + p.editParams.deepCopy()).takeLast(30),
+                            editParams = decoded.deepCopy(),
+                            statusBadge = "RECIPE",
+                        )
+                    } else p
+                },
+                statusToast = "Applied \"${recipe.name}\" to ${targets.size} photo(s)",
+            )
+        }
+        _uiState.value.activePhoto?.let { if (it.id in targets) triggerRender(it.editParams, debounceMs = 0L) }
     }
 
     fun deleteRecipe(id: String) {

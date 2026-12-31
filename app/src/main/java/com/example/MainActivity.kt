@@ -257,6 +257,7 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                 onUpdateParams = vm::updateActiveParams,
                                 onUndo = vm::undo,
                                 onRedo = vm::redo,
+                                onJumpToUndoStep = vm::jumpToUndoStep,
                                 onReset = vm::resetActiveEdits,
                                 onAutoEdit = vm::runAutoEditOnActive,
                                 onAutoWb = vm::runAutoWbOnActive,
@@ -312,6 +313,7 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                 exportProgress = exportProgress,
                                 onToggleSelect = vm::toggleBatchSelect,
                                 onSelectAll = vm::selectAllBatch,
+                                onSelectPicks = vm::selectPicks,
                                 onClearSelection = vm::clearBatchSelection,
                                 onOpenInEditor = { id ->
                                     vm.selectPhoto(id)
@@ -321,6 +323,12 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
                                 onAutoWbAll = vm::runBatchAutoWb,
                                 onOpenCopyModal = { showCopyModal = true },
                                 onPaste = { vm.pasteToSelectedOrActive() },
+                                onSyncActive = { vm.syncActiveToSelected() },
+                                onResetSelected = vm::resetSelectedBatch,
+                                onRemoveSelected = vm::removeSelectedBatch,
+                                onRemoveRejected = vm::removeRejectedBatch,
+                                onCycleCullFlag = vm::cyclePhotoCullFlag,
+                                onSetStarRating = vm::setPhotoStarRating,
                                 onOpenExportModal = { showExportModal = true },
                                 onCancelExport = vm::cancelBatchExport,
                                 onSaveRecipe = {
@@ -344,8 +352,17 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
     }
 
     if (showCopyModal) {
+        val active = state.activePhoto
+        val summary = active?.let { p ->
+            val ev = p.editParams.exposure
+            val evStr = if (kotlin.math.abs(ev) > 0.01f) {
+                " • ${if (ev > 0f) "+" else ""}${"%.2f".format(ev)} EV"
+            } else ""
+            "${p.displayName} (${p.editParams.filmSim.shortName}$evStr)"
+        }
         CopySettingsModal(
             initialMask = copyMask,
+            sourceSummary = summary,
             onDismiss = { showCopyModal = false },
             onConfirmCopy = { mask ->
                 vm.copyFromActive(mask)
@@ -355,15 +372,24 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
     }
 
     if (showExportModal) {
-        val count = if (state.selectedBatchIds.isNotEmpty()) state.selectedBatchIds.size else state.photos.size
+        val hasSel = state.selectedBatchIds.isNotEmpty()
+        val count = if (hasSel) state.selectedBatchIds.size else state.photos.size
+        val scope = if (hasSel) "$count selected" else "all $count"
+        val sampleName = if (hasSel) {
+            state.photos.firstOrNull { it.id in state.selectedBatchIds }?.displayName
+        } else {
+            state.photos.firstOrNull()?.displayName
+        }
         BatchExportModal(
             initialConfig = exportConfig,
             photoCount = count,
+            scopeLabel = scope,
+            sampleFileName = sampleName,
             onDismiss = { showExportModal = false },
             onStartExport = { cfg ->
                 showExportModal = false
                 runWithNotificationPermission {
-                    vm.startBatchExport(cfg, onlySelected = state.selectedBatchIds.isNotEmpty())
+                    vm.startBatchExport(cfg, onlySelected = hasSel)
                 }
             },
         )

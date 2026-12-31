@@ -17,15 +17,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -42,17 +50,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.ColorWheelValue
 import com.example.data.CurvePoint
 import com.example.editor.pipeline.LinearEditProcessor
 import com.example.editor.pipeline.LinearMath
 import com.example.ui.theme.AmberPrimary
+import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.SignalBlue
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.SignalRed
 import com.example.ui.theme.ZincBorder
+import com.example.ui.theme.ZincSurface
 import com.example.ui.theme.ZincSurfaceElevated
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -62,6 +74,46 @@ import kotlin.math.min
 import kotlin.math.sin
 
 const val MAX_TONE_CURVE_POINTS = 7
+
+/**
+ * Fine and coarse step sizes for PC-grade micro-stepping on mobile sliders.
+ */
+fun sliderStepSizes(range: ClosedFloatingPointRange<Float>): Pair<Float, Float> {
+    val span = (range.endInclusive - range.start).coerceAtLeast(1e-4f)
+    return when {
+        span <= 10f -> 0.05f to 0.25f   // EV (-4..4)
+        span <= 40f -> 0.5f to 2.0f     // Straighten (-15..15)
+        else -> 1f to 10f               // Standard 0..100 or -100..+100
+    }
+}
+
+/**
+ * Parses exact numeric input typed into a slider precision dialog.
+ * Supports leading "+", "-", and comma/dot decimal separators; clamps to [range].
+ * Returns null if the input is blank or not a valid finite number.
+ */
+fun parseSliderNumericInput(
+    text: String,
+    range: ClosedFloatingPointRange<Float>,
+): Float? {
+    val cleaned = text.trim().replace(',', '.')
+    if (cleaned.isEmpty() || cleaned == "-" || cleaned == "+" || cleaned == ".") return null
+    val parsed = cleaned.toFloatOrNull() ?: return null
+    if (!parsed.isFinite()) return null
+    return parsed.coerceIn(range.start, range.endInclusive)
+}
+
+/**
+ * Formats a slider value for pre-filling the precision numeric text field.
+ */
+fun formatSliderRawNumber(value: Float, range: ClosedFloatingPointRange<Float>): String {
+    val span = (range.endInclusive - range.start).coerceAtLeast(1e-4f)
+    return when {
+        span <= 10f -> String.format(Locale.US, "%.2f", value)
+        span <= 40f -> String.format(Locale.US, "%.1f", value)
+        else -> value.toInt().toString()
+    }
+}
 
 /**
  * Adds a new tone curve control point sorted by X if fewer than MAX_TONE_CURVE_POINTS exist
@@ -106,6 +158,7 @@ fun DarkroomSlider(
     val span = (range.endInclusive - range.start).coerceAtLeast(1e-4f)
     val isModified = abs(value - neutralValue) > span * 0.005f
     var lastHapticValue by remember { mutableFloatStateOf(value) }
+    var showPrecisionDialog by remember { mutableStateOf(false) }
     val currentOnReset by rememberUpdatedState(onReset)
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -143,12 +196,27 @@ fun DarkroomSlider(
                     )
                 }
             }
-            Text(
-                text = valueFormat(value),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (isModified) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (isModified) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            // Tappable precision readout (48dp touch target) opening exact numeric + micro-step dialog
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (isModified) accentColor.copy(alpha = 0.14f) else Color.Transparent)
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showPrecisionDialog = true
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .testTag("${testTag}_value"),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Text(
+                    text = valueFormat(value),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isModified) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isModified) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             // Subtle center neutral notch on bipolar sliders (-100..+100, -4..+4 EV, etc.)
@@ -195,6 +263,150 @@ fun DarkroomSlider(
                     .testTag(testTag),
             )
         }
+    }
+
+    if (showPrecisionDialog) {
+        val (fineStep, coarseStep) = remember(range) { sliderStepSizes(range) }
+        var textInput by remember(value) { mutableStateOf(formatSliderRawNumber(value, range)) }
+        val parsed = parseSliderNumericInput(textInput, range)
+        val rawFloat = textInput.trim().replace(',', '.').toFloatOrNull()
+        val isClamped = rawFloat != null && rawFloat.isFinite() &&
+            (rawFloat < range.start || rawFloat > range.endInclusive)
+        val stepLabel: (Float) -> String = { s ->
+            if (s < 1f) String.format(Locale.US, "%.2f", s).trimEnd('0').trimEnd('.') else s.toInt().toString()
+        }
+
+        fun applyStep(delta: Float) {
+            val base = parseSliderNumericInput(textInput, range) ?: value
+            val next = (base + delta).coerceIn(range.start, range.endInclusive)
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            textInput = formatSliderRawNumber(next, range)
+            lastHapticValue = next
+            onValueChange(next)
+        }
+
+        AlertDialog(
+            onDismissRequest = { showPrecisionDialog = false },
+            containerColor = ZincSurface,
+            title = { Text(label) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Range: ${formatSliderRawNumber(range.start, range)} to ${formatSliderRawNumber(range.endInclusive, range)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = textInput,
+                            onValueChange = { textInput = it },
+                            label = { Text("Exact value") },
+                            singleLine = true,
+                            isError = textInput.isNotBlank() && parsed == null,
+                            supportingText = {
+                                when {
+                                    textInput.isNotBlank() && parsed == null -> Text("Enter a valid number")
+                                    isClamped -> Text("Will clamp to slider range")
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("precision_input"),
+                        )
+                        if (range.start < 0f) {
+                            OutlinedButton(
+                                onClick = {
+                                    val t = textInput.trim()
+                                    textInput = when {
+                                        t.startsWith("-") -> t.removePrefix("-")
+                                        t.startsWith("+") -> "-${t.removePrefix("+")}"
+                                        t.isEmpty() -> "-"
+                                        else -> "-$t"
+                                    }
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(48.dp)
+                                    .testTag("precision_negate_button"),
+                            ) {
+                                Text("±")
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { applyStep(-coarseStep) },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("precision_step_neg_coarse"),
+                        ) { Text("-${stepLabel(coarseStep)}", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { applyStep(-fineStep) },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("precision_step_neg_fine"),
+                        ) { Text("-${stepLabel(fineStep)}", style = MaterialTheme.typography.labelSmall) }
+                        TextButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                textInput = formatSliderRawNumber(neutralValue, range)
+                                lastHapticValue = neutralValue
+                                if (onReset != null) onReset() else onValueChange(neutralValue)
+                            },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("precision_reset_button"),
+                        ) { Text("Reset", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { applyStep(fineStep) },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("precision_step_pos_fine"),
+                        ) { Text("+${stepLabel(fineStep)}", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { applyStep(coarseStep) },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("precision_step_pos_coarse"),
+                        ) { Text("+${stepLabel(coarseStep)}", style = MaterialTheme.typography.labelSmall) }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPrecisionDialog = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    enabled = parsed != null,
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = ObsidianBlack),
+                    onClick = {
+                        parsed?.let {
+                            lastHapticValue = it
+                            onValueChange(it)
+                        }
+                        showPrecisionDialog = false
+                    },
+                    modifier = Modifier.testTag("precision_apply_button"),
+                ) { Text("Apply") }
+            },
+        )
     }
 }
 
