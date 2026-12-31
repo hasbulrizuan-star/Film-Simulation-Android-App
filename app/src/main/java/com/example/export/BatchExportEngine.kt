@@ -7,6 +7,7 @@ import android.os.Build
 import com.example.data.ExportConfig
 import com.example.data.ExportFormat
 import com.example.data.PhotoItem
+import com.example.data.ResizePreset
 import com.example.editor.pipeline.LinearEditProcessor
 import com.example.editor.pipeline.SafeBitmapDecoder
 import kotlinx.coroutines.Dispatchers
@@ -16,33 +17,70 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Streams edited photos directly to Scoped Storage MediaStore (DCIM/FilmSim)
- * with sampled OOM-safe decoding, EXIF orientation, unique collision-safe filenames,
- * and IS_PENDING cleanup on failure.
+ * Full-Resolution Original Export Engine.
+ *
+ * Strict guarantees:
+ * - **NEVER** reads from `photo.smartPreviewPath`, Smart Preview `.fsp` caches, or embedded thumbnails.
+ * - **NO** hidden 4096px clamp: full-resolution exports decode 1:1 native sensor pixels.
+ * - For RAW photos (`photo.isRaw == true`), `resizePreset` is ALWAYS ignored — every RAW exports
+ *   strictly at FULL native sensor resolution (LibRaw full-sensor linear float first, else
+ *   full-resolution OS ImageDecoder / BitmapFactory `inSampleSize = 1`).
+ * - If a proprietary RAW cannot be decoded at full resolution, export fails loudly rather than
+ *   silently exporting a low-res embedded preview.
  */
 object BatchExportEngine {
 
-    private const val MAX_SAFE_EXPORT_EDGE = 4096
+    /**
+     * Resolves the effective export max edge for a given photo & config.
+     * RAW photos ALWAYS return `null` (1:1 full native sensor resolution, never resized).
+     */
+    fun resolveEffectiveMaxEdge(isRaw: Boolean, resizePreset: ResizePreset): Int? {
+        if (isRaw) return null
+        return resizePreset.maxEdgePx
+    }
 
     suspend fun exportSinglePhoto(
         context: Context,
         photo: PhotoItem,
         config: ExportConfig,
     ): Result<Uri> = withContext(Dispatchers.IO) {
-        val maxEdge = (config.resizePreset.maxEdgePx ?: MAX_SAFE_EXPORT_EDGE)
-            .coerceAtMost(MAX_SAFE_EXPORT_EDGE)
-
+        val effectiveMaxEdge = resolveEffectiveMaxEdge(photo.isRaw, config.resizePreset)
         var srcBitmap: Bitmap? = null
         var renderedBitmap: Bitmap? = null
         try {
-            srcBitmap = loadSourceBitmap(context, photo, maxEdge)
-                ?: return@withContext Result.failure(IllegalStateException("Unable to decode ${photo.displayName}"))
+            val uri = photo.sourceUri?.let(Uri::parse)
 
-            val rendered = LinearEditProcessor.renderBitmap(
-                source = srcBitmap,
-                params = photo.editParams,
-                maxEdgePx = config.resizePreset.maxEdgePx,
-            ).bitmap
+            // 1. For RAW originals, always try native LibRaw FULL-SENSOR linear float first
+            val rawLinear = if (photo.isRaw && uri != null) {
+                SafeBitmapDecoder.decodeRawFullSensorViaNative(context, uri, photo.rawFormat)
+            } else null
+
+            val rendered = if (rawLinear != null) {
+                LinearEditProcessor.renderLinearBuffer(
+                    sourceLinear = rawLinear.linearRgb,
+                    sourceWidth = rawLinear.width,
+                    sourceHeight = rawLinear.height,
+                    params = photo.editParams,
+                    maxEdgePx = null, // RAW ALWAYS exports full native sensor resolution
+                ).bitmap
+            } else {
+                // 2. Load ORIGINAL file at EXACT 1:1 FULL resolution (zero inSampleSize, zero Smart Preview)
+                srcBitmap = loadFullResolutionOriginal(context, photo)
+                    ?: return@withContext Result.failure(
+                        IllegalStateException(
+                            if (photo.isRaw) {
+                                "Cannot decode full-resolution RAW for ${photo.displayName} (.${photo.rawFormat}). Refusing to export a low-res preview."
+                            } else {
+                                "Unable to decode full-resolution original ${photo.displayName}"
+                            },
+                        ),
+                    )
+                LinearEditProcessor.renderBitmap(
+                    source = srcBitmap,
+                    params = photo.editParams,
+                    maxEdgePx = effectiveMaxEdge,
+                ).bitmap
+            }
             renderedBitmap = rendered
 
             val safeStem = photo.displayName.substringBeforeLast('.')
@@ -81,11 +119,11 @@ object BatchExportEngine {
         }
     }
 
-    private fun loadSourceBitmap(context: Context, photo: PhotoItem, maxEdgePx: Int): Bitmap? {
+    private fun loadFullResolutionOriginal(context: Context, photo: PhotoItem): Bitmap? {
         if (photo.drawableResId != null) {
-            return SafeBitmapDecoder.decodeResourceSampled(context, photo.drawableResId, maxEdgePx)
+            return SafeBitmapDecoder.decodeResourceFullResolution(context, photo.drawableResId)
         }
         val uriStr = photo.sourceUri ?: return null
-        return SafeBitmapDecoder.decodeUriSampled(context, Uri.parse(uriStr), maxEdgePx)
+        return SafeBitmapDecoder.decodeUriFullResolution(context, Uri.parse(uriStr))
     }
 }

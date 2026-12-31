@@ -150,12 +150,18 @@ class SonySsdpClient(private val context: Context) {
             val body = match.groupValues[2]
             val title = titleRegex.find(body)?.groupValues?.get(1) ?: "DSC_$id"
             val date = dateRegex.find(body)?.groupValues?.get(1) ?: ""
-            // Prefer FULL-RESOLUTION original resource (largest byte size / never LRG_TN/SM_TN thumbnail)
+            // Strictly pull FULL-RESOLUTION original resource — never fall back to LRG_TN/SM_TN/JPEG_TN thumbnails
             val resources = resRegex.findAll(body).toList()
             val best = resources
-                .filterNot { it.groupValues[1].contains("LRG_TN", true) || it.groupValues[1].contains("SM_TN", true) }
+                .filterNot { res ->
+                    val proto = res.groupValues[1]
+                    proto.contains("LRG_TN", true) ||
+                        proto.contains("SM_TN", true) ||
+                        proto.contains("MED_TN", true) ||
+                        proto.contains("JPEG_TN", true) ||
+                        proto.contains("THUMB", true)
+                }
                 .maxByOrNull { it.groupValues[2].toLongOrNull() ?: 0L }
-                ?: resources.maxByOrNull { it.groupValues[2].toLongOrNull() ?: 0L }
                 ?: continue
             val url = best.groupValues[3].replace("&amp;", "&").trim()
             val size = best.groupValues[2].toLongOrNull() ?: 0L

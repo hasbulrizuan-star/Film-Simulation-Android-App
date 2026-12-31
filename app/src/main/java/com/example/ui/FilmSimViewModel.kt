@@ -8,6 +8,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FilmSimApp
 import com.example.camera.CameraManualSettings
+import com.example.catalog.CatalogWorkingBuffer
+import com.example.catalog.SmartCatalogManager
 import com.example.data.CopyField
 import com.example.data.CopySettingsMask
 import com.example.data.CullFlag
@@ -110,11 +112,13 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
     val exportProgress = BatchExportService.progress
     val sonyProgress = SonyImportService.progress
 
-    private val maxCacheKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 10L)
-        .coerceIn(16_384L, 65_536L).toInt()
-    private val decodedCache = object : LruCache<String, Bitmap>(maxCacheKb) {
-        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    private val maxCacheKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L)
+        .coerceIn(32_768L, 131_072L).toInt()
+    private val catalogCache = object : LruCache<String, CatalogWorkingBuffer>(maxCacheKb) {
+        override fun sizeOf(key: String, value: CatalogWorkingBuffer): Int =
+            ((value.linearRgb.size.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
     }
+    private var activeWorkingBuffer: CatalogWorkingBuffer? = null
     private var renderJob: Job? = null
     private var persistJob: Job? = null
 
@@ -139,17 +143,44 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val photo = _uiState.value.photos.find { it.id == photoId } ?: return
         viewModelScope.launch {
             try {
-                val bmp = loadPreviewBitmap(photo)
-                if (bmp != null && !bmp.isRecycled) {
-                    _uiState.update { it.copy(originalBitmap = bmp) }
-                    triggerRender(photo.editParams, debounceMs = 0L)
+                val buf = loadCatalogBuffer(photo)
+                if (buf != null) {
+                    activeWorkingBuffer = buf
+                    val beforeBmp = withContext(Dispatchers.Default) {
+                        LinearEditProcessor.linearToBitmap(buf.linearRgb, buf.width, buf.height)
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            originalBitmap = beforeBmp,
+                            photos = state.photos.map { p ->
+                                if (p.id == photoId) {
+                                    p.copy(
+                                        widthPx = buf.originalWidth,
+                                        heightPx = buf.originalHeight,
+                                        smartPreviewWidth = buf.width,
+                                        smartPreviewHeight = buf.height,
+                                        smartPreviewPath = buf.smartPreviewPath,
+                                        isSmartPreviewActive = buf.isSmartPreviewScaled,
+                                    )
+                                } else p
+                            },
+                        )
+                    }
+                    val latestParams = _uiState.value.photos.find { it.id == photoId }?.editParams ?: photo.editParams
+                    triggerRender(latestParams, debounceMs = 0L)
                 } else {
-                    showToast("Unable to decode ${photo.displayName}")
+                    showToast(
+                        if (photo.isRaw) {
+                            "Full-res RAW decode unavailable for ${photo.displayName} (no preview fallback)"
+                        } else {
+                            "Unable to decode ${photo.displayName}"
+                        },
+                    )
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                showToast("Preview error: ${t.message ?: "unsupported format"}")
+                showToast("Catalog load error: ${t.message ?: "unsupported format"}")
             }
         }
     }
@@ -278,11 +309,13 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val photo = _uiState.value.activePhoto ?: return
         viewModelScope.launch {
             try {
-                val bmp = loadPreviewBitmap(photo) ?: run {
-                    showToast("Image still loading — try again")
+                val buf = loadCatalogBuffer(photo) ?: run {
+                    showToast("Catalog buffer still loading — try again")
                     return@launch
                 }
-                val result = withContext(Dispatchers.Default) { AutoEditEngine.analyzeBitmap(bmp) }
+                val result = withContext(Dispatchers.Default) {
+                    AutoEditEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
+                }
                 updateActiveParams(pushUndo = true) { result.applyTo(it) }
                 _uiState.update { state ->
                     state.copy(
@@ -304,11 +337,13 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         val photo = _uiState.value.activePhoto ?: return
         viewModelScope.launch {
             try {
-                val bmp = loadPreviewBitmap(photo) ?: run {
-                    showToast("Image still loading — try again")
+                val buf = loadCatalogBuffer(photo) ?: run {
+                    showToast("Catalog buffer still loading — try again")
                     return@launch
                 }
-                val result = withContext(Dispatchers.Default) { AutoWbEngine.analyzeBitmap(bmp) }
+                val result = withContext(Dispatchers.Default) {
+                    AutoWbEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
+                }
                 updateActiveParams(pushUndo = true) { result.applyTo(it) }
                 _uiState.update { state ->
                     state.copy(
@@ -338,8 +373,8 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
                         _uiState.update {
                             it.copy(batchBusyLabel = "Auto Edit ${index + 1}/${targets.size} • ${p.displayName}")
                         }
-                        val bmp = loadPreviewBitmap(p) ?: return@forEachIndexed
-                        val res = AutoEditEngine.analyzeBitmap(bmp)
+                        val buf = loadCatalogBuffer(p) ?: return@forEachIndexed
+                        val res = AutoEditEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
                         updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
                     }
                 }
@@ -380,8 +415,8 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
                         _uiState.update {
                             it.copy(batchBusyLabel = "Auto WB ${index + 1}/${targets.size} • ${p.displayName}")
                         }
-                        val bmp = loadPreviewBitmap(p) ?: return@forEachIndexed
-                        val res = AutoWbEngine.analyzeBitmap(bmp)
+                        val buf = loadCatalogBuffer(p) ?: return@forEachIndexed
+                        val res = AutoWbEngine.analyzeLinear(buf.linearRgb, buf.width, buf.height)
                         updatedMap[p.id] = res.applyTo(p.editParams) to res.diagnosis
                     }
                 }
@@ -750,8 +785,9 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         if (wasActive) {
             renderJob?.cancel()
             persistJob?.cancel()
+            activeWorkingBuffer = null
         }
-        decodedCache.remove(photoId)
+        catalogCache.remove(photoId)
 
         var nextActiveId: String? = null
         _uiState.update { state ->
@@ -782,6 +818,7 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { repository.deletePhotoHistory(photoId) }
+            SmartCatalogManager.deleteCatalogEntry(app, photoId, repository)
         }
         if (wasActive && nextActiveId != null) {
             selectPhoto(nextActiveId)
@@ -955,9 +992,14 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         SonyImportService.cancelImport(app)
     }
 
+    /**
+     * Progressive two-stage Lightroom-style linear renderer sourced strictly from the
+     * FP16 Smart Preview catalog buffer (up to 2560px) or 1:1 original — NEVER an embedded thumbnail.
+     * - Stage 1 (during rapid slider drag): responsive linear pass from the same catalog buffer.
+     * - Stage 2 (after 180ms settle): full Smart Preview resolution (maxEdgePx = null) matching export.
+     */
     private fun triggerRender(params: EditParams, debounceMs: Long) {
-        val baseBitmap = _uiState.value.originalBitmap ?: return
-        if (baseBitmap.isRecycled) return
+        val buf = activeWorkingBuffer ?: return
         val lut = _uiState.value.customLut
         val overlayId = if (_uiState.value.showMaskOverlay) _uiState.value.selectedMaskId else null
         renderJob?.cancel()
@@ -965,19 +1007,42 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
             if (debounceMs > 0) delay(debounceMs)
             _uiState.update { it.copy(isRendering = true) }
             try {
-                val result = LinearEditProcessor.renderBitmap(
-                    source = baseBitmap,
+                if (debounceMs > 0L && kotlin.math.max(buf.width, buf.height) > INTERACTIVE_DRAG_EDGE) {
+                    val fastResult = LinearEditProcessor.renderLinearBuffer(
+                        sourceLinear = buf.linearRgb,
+                        sourceWidth = buf.width,
+                        sourceHeight = buf.height,
+                        params = params,
+                        customLut = lut,
+                        showMaskOverlayId = overlayId,
+                        maxEdgePx = INTERACTIVE_DRAG_EDGE,
+                    )
+                    _uiState.update {
+                        it.copy(
+                            renderedBitmap = fastResult.bitmap,
+                            histogram = fastResult.histogram,
+                            renderTimeMs = fastResult.renderTimeMs,
+                            usedNativeEngine = fastResult.usedNativeEngine,
+                        )
+                    }
+                    delay(SETTLE_DELAY_MS)
+                }
+                // Full Smart Preview (up to 2560px FP16) or exact 1:1 original linear float simulation
+                val fullResult = LinearEditProcessor.renderLinearBuffer(
+                    sourceLinear = buf.linearRgb,
+                    sourceWidth = buf.width,
+                    sourceHeight = buf.height,
                     params = params,
                     customLut = lut,
                     showMaskOverlayId = overlayId,
-                    maxEdgePx = 640,
+                    maxEdgePx = null,
                 )
                 _uiState.update {
                     it.copy(
-                        renderedBitmap = result.bitmap,
-                        histogram = result.histogram,
-                        renderTimeMs = result.renderTimeMs,
-                        usedNativeEngine = result.usedNativeEngine,
+                        renderedBitmap = fullResult.bitmap,
+                        histogram = fullResult.histogram,
+                        renderTimeMs = fullResult.renderTimeMs,
+                        usedNativeEngine = fullResult.usedNativeEngine,
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1008,25 +1073,17 @@ class FilmSimViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun loadPreviewBitmap(photo: PhotoItem): Bitmap? = withContext(Dispatchers.IO) {
-        decodedCache.get(photo.id)?.let { cached ->
-            if (!cached.isRecycled) return@withContext cached
-            decodedCache.remove(photo.id)
+    private suspend fun loadCatalogBuffer(photo: PhotoItem): CatalogWorkingBuffer? {
+        catalogCache.get(photo.id)?.let { return it }
+        val loaded = SmartCatalogManager.loadOrBuildWorkingBuffer(app, photo, repository)
+        if (loaded != null) {
+            catalogCache.put(photo.id, loaded)
         }
-        val bmp = if (photo.drawableResId != null) {
-            SafeBitmapDecoder.decodeResourceSampled(app, photo.drawableResId, PREVIEW_MAX_EDGE)
-        } else if (photo.sourceUri != null) {
-            runCatching {
-                SafeBitmapDecoder.decodeUriSampled(app, Uri.parse(photo.sourceUri), PREVIEW_MAX_EDGE)
-            }.getOrNull()
-        } else null
-        if (bmp != null && !bmp.isRecycled) {
-            decodedCache.put(photo.id, bmp)
-        }
-        bmp
+        return loaded
     }
 
     companion object {
-        private const val PREVIEW_MAX_EDGE = 1280
+        private const val INTERACTIVE_DRAG_EDGE = 1280
+        private const val SETTLE_DELAY_MS = 180L
     }
 }

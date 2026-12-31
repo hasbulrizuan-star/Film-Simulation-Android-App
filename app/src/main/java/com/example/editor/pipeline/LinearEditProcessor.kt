@@ -42,8 +42,46 @@ object LinearEditProcessor {
         val usedNativeEngine: Boolean,
     )
 
-    suspend fun renderBitmap(
-        source: Bitmap,
+    /**
+     * Converts a scene-linear float RGB buffer directly into a displayable sRGB ARGB_8888 Bitmap.
+     */
+    fun linearToBitmap(
+        linearRgb: FloatArray,
+        width: Int,
+        height: Int,
+        maxEdgePx: Int? = null,
+    ): Bitmap {
+        val (w, h, buf) = if (maxEdgePx != null && maxEdgePx > 0 && max(width, height) > maxEdgePx) {
+            com.example.catalog.SmartPreviewCodec.downscaleLinearArea(linearRgb, width, height, maxEdgePx)
+        } else {
+            Triple(width, height, linearRgb)
+        }
+        val n = w * h
+        val outPixels = IntArray(n)
+        for (i in 0 until n) {
+            val rawR = buf[i * 3]
+            val rawG = buf[i * 3 + 1]
+            val rawB = buf[i * 3 + 2]
+            val ri = (LinearMath.linearToSrgb(if (rawR.isFinite()) rawR else 0f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val gi = (LinearMath.linearToSrgb(if (rawG.isFinite()) rawG else 0f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val bi = (LinearMath.linearToSrgb(if (rawB.isFinite()) rawB else 0f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            outPixels[i] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /**
+     * Renders directly from a linear floating-point RGB buffer (Smart Preview FP16 catalog or
+     * full-sensor LibRaw output) with ZERO 8-bit sRGB intermediate roundtrips.
+     *
+     * Note: Does NOT mutate [sourceLinear].
+     */
+    suspend fun renderLinearBuffer(
+        sourceLinear: FloatArray,
+        sourceWidth: Int,
+        sourceHeight: Int,
         params: EditParams,
         customLut: FilmSimLibrary.CubeLut3D? = null,
         showMaskOverlayId: String? = null,
@@ -52,31 +90,16 @@ object LinearEditProcessor {
         val ctx = currentCoroutineContext()
         ctx.ensureActive()
         val startMs = System.currentTimeMillis()
-        require(!source.isRecycled && source.width > 0 && source.height > 0) {
-            "Source bitmap is recycled or empty"
+        require(sourceWidth > 0 && sourceHeight > 0 && sourceLinear.size >= sourceWidth * sourceHeight * 3) {
+            "Invalid linear RGB buffer dimensions"
         }
 
-        val working = prepareWorkingBitmap(source, maxEdgePx)
-        val width = working.width
-        val height = working.height
+        val (width, height, workingLinear) = if (maxEdgePx != null && maxEdgePx > 0 && max(sourceWidth, sourceHeight) > maxEdgePx) {
+            com.example.catalog.SmartPreviewCodec.downscaleLinearArea(sourceLinear, sourceWidth, sourceHeight, maxEdgePx)
+        } else {
+            Triple(sourceWidth, sourceHeight, sourceLinear.copyOf(sourceWidth * sourceHeight * 3))
+        }
         val n = width * height
-
-        val argb = IntArray(n)
-        working.getPixels(argb, 0, width, 0, 0, width, height)
-        if (working !== source && !working.isRecycled) {
-            working.recycle()
-        }
-
-        ctx.ensureActive()
-
-        // Decode into true linear float RGB buffer
-        val linear = FloatArray(n * 3)
-        for (i in 0 until n) {
-            val px = argb[i]
-            linear[i * 3] = LinearMath.SRGB_TO_LINEAR_LUT[(px shr 16) and 0xFF]
-            linear[i * 3 + 1] = LinearMath.SRGB_TO_LINEAR_LUT[(px shr 8) and 0xFF]
-            linear[i * 3 + 2] = LinearMath.SRGB_TO_LINEAR_LUT[px and 0xFF]
-        }
 
         ctx.ensureActive()
 
@@ -92,14 +115,14 @@ object LinearEditProcessor {
             params.colorGrading.shadows.saturation > 0.005f ||
             params.colorGrading.midtones.saturation > 0.005f ||
             params.colorGrading.highlights.saturation > 0.005f
-        val usedNative = !hasKotlinOnlyFeatures && NativeBridge.tryProcessLinearBuffer(linear, width, height, params)
+        val usedNative = !hasKotlinOnlyFeatures && NativeBridge.tryProcessLinearBuffer(workingLinear, width, height, params)
         if (!usedNative) {
-            processLinearBuffer(linear, width, height, params, customLut, showMaskOverlayId)
+            processLinearBuffer(workingLinear, width, height, params, customLut, showMaskOverlayId)
         }
 
         ctx.ensureActive()
 
-        // Histogram + encode to ARGB_8888 output
+        // Histogram + encode row-by-row to ARGB_8888 output (lower peak RAM for 24–50 MP exports)
         val rBins = IntArray(64)
         val gBins = IntArray(64)
         val bBins = IntArray(64)
@@ -107,27 +130,34 @@ object LinearEditProcessor {
         var hiClip = 0
         var shClip = 0
 
-        val outPixels = IntArray(n)
-        for (i in 0 until n) {
-            val rawR = linear[i * 3]
-            val rawG = linear[i * 3 + 1]
-            val rawB = linear[i * 3 + 2]
-            val r = LinearMath.linearToSrgb(if (rawR.isFinite()) rawR else 0f)
-            val g = LinearMath.linearToSrgb(if (rawG.isFinite()) rawG else 0f)
-            val b = LinearMath.linearToSrgb(if (rawB.isFinite()) rawB else 0f)
-            val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val li = (0.2126f * ri + 0.7152f * gi + 0.0722f * bi).toInt().coerceIn(0, 255)
+        val outBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val rowPixels = IntArray(width)
+        var rowOffset = 0
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val p3 = (rowOffset + x) * 3
+                val rawR = workingLinear[p3]
+                val rawG = workingLinear[p3 + 1]
+                val rawB = workingLinear[p3 + 2]
+                val r = LinearMath.linearToSrgb(if (rawR.isFinite()) rawR else 0f)
+                val g = LinearMath.linearToSrgb(if (rawG.isFinite()) rawG else 0f)
+                val b = LinearMath.linearToSrgb(if (rawB.isFinite()) rawB else 0f)
+                val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
+                val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
+                val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
+                val li = (0.2126f * ri + 0.7152f * gi + 0.0722f * bi).toInt().coerceIn(0, 255)
 
-            rBins[ri shr 2]++
-            gBins[gi shr 2]++
-            bBins[bi shr 2]++
-            lBins[li shr 2]++
-            if (ri >= 253 || gi >= 253 || bi >= 253) hiClip++
-            if (ri <= 2 && gi <= 2 && bi <= 2) shClip++
+                rBins[ri shr 2]++
+                gBins[gi shr 2]++
+                bBins[bi shr 2]++
+                lBins[li shr 2]++
+                if (ri >= 253 || gi >= 253 || bi >= 253) hiClip++
+                if (ri <= 2 && gi <= 2 && bi <= 2) shClip++
 
-            outPixels[i] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                rowPixels[x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+            }
+            outBitmap.setPixels(rowPixels, 0, width, 0, y, width, 1)
+            rowOffset += width
         }
 
         val maxBin = maxOf(
@@ -147,8 +177,6 @@ object LinearEditProcessor {
             shadowClipPct = shClip * 100f / max(n, 1),
         )
 
-        val outBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        outBitmap.setPixels(outPixels, 0, width, 0, 0, width, height)
         val transformed = applyCropAndGeometry(outBitmap, params)
 
         RenderResult(
@@ -156,6 +184,37 @@ object LinearEditProcessor {
             histogram = hist,
             renderTimeMs = System.currentTimeMillis() - startMs,
             usedNativeEngine = usedNative,
+        )
+    }
+
+    suspend fun renderBitmap(
+        source: Bitmap,
+        params: EditParams,
+        customLut: FilmSimLibrary.CubeLut3D? = null,
+        showMaskOverlayId: String? = null,
+        maxEdgePx: Int? = null,
+    ): RenderResult = withContext(Dispatchers.Default) {
+        currentCoroutineContext().ensureActive()
+        require(!source.isRecycled && source.width > 0 && source.height > 0) {
+            "Source bitmap is recycled or empty"
+        }
+
+        val working = prepareWorkingBitmap(source, maxEdgePx)
+        val width = working.width
+        val height = working.height
+        val linear = SafeBitmapDecoder.bitmapToLinearFloat(working)
+        if (working !== source && !working.isRecycled) {
+            working.recycle()
+        }
+
+        renderLinearBuffer(
+            sourceLinear = linear,
+            sourceWidth = width,
+            sourceHeight = height,
+            params = params,
+            customLut = customLut,
+            showMaskOverlayId = showMaskOverlayId,
+            maxEdgePx = null,
         )
     }
 

@@ -6,8 +6,13 @@
 #include "tone_curves.h"
 
 namespace filmsim {
+struct DecodedRawImage {
+    int width = 0;
+    int height = 0;
+    std::vector<float> linearRgb;
+};
 void runPureRawEngine(float* rgb, int width, int height, float pureDenoise, float pureDetail);
-std::vector<float> decodeRawToLinearFloat(const std::string& path, bool fullSensor);
+DecodedRawImage decodeRawFullSensorLinear(const std::string& path);
 } // namespace filmsim
 
 extern "C" JNIEXPORT void JNICALL
@@ -59,20 +64,25 @@ Java_com_example_editor_pipeline_NativeBridge_nativeProcessLinearBuffer(
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
-Java_com_example_editor_pipeline_NativeBridge_nativeDecodeRaw(
+Java_com_example_editor_pipeline_NativeBridge_nativeDecodeRawFullSensor(
     JNIEnv* env,
     jobject /* this */,
     jstring filePath,
-    jboolean fullSensor
+    jintArray outDims
 ) {
     const char* cPath = env->GetStringUTFChars(filePath, nullptr);
     if (!cPath) return nullptr;
     std::string path(cPath);
     env->ReleaseStringUTFChars(filePath, cPath);
 
-    auto decoded = filmsim::decodeRawToLinearFloat(path, fullSensor == JNI_TRUE);
-    if (decoded.empty()) return nullptr;
-    jfloatArray out = env->NewFloatArray(static_cast<jsize>(decoded.size()));
-    env->SetFloatArrayRegion(out, 0, static_cast<jsize>(decoded.size()), decoded.data());
+    auto decoded = filmsim::decodeRawFullSensorLinear(path);
+    if (decoded.width <= 0 || decoded.height <= 0 || decoded.linearRgb.empty()) return nullptr;
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        jint dims[2] = { decoded.width, decoded.height };
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(decoded.linearRgb.size()));
+    if (!out) return nullptr;
+    env->SetFloatArrayRegion(out, 0, static_cast<jsize>(decoded.linearRgb.size()), decoded.linearRgb.data());
     return out;
 }

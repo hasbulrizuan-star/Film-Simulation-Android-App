@@ -3,9 +3,17 @@ package com.example.editor.pipeline
 import com.example.data.EditParams
 
 /**
+ * Full-sensor linear floating-point RGB buffer returned from native LibRaw or full-res decode.
+ */
+data class RawLinearBuffer(
+    val width: Int,
+    val height: Int,
+    val linearRgb: FloatArray,
+)
+
+/**
  * JNI bridge to libfilmsim_native.so (C++ NDK + LibRaw + multi-threaded PureRAW).
- * Gracefully detects absence of the native library in pure JVM / non-NDK builds and
- * falls back to the bit-matched Kotlin linear-light engine.
+ * RAW decoding strictly targets full native sensor resolution with zero preview fallbacks.
  */
 object NativeBridge {
     val isNativeLoaded: Boolean = try {
@@ -16,7 +24,7 @@ object NativeBridge {
     }
 
     fun engineLabel(): String =
-        if (isNativeLoaded) "C++ NDK + LibRaw (MT)" else "Linear Float Engine (GL/KT)"
+        if (isNativeLoaded) "C++ NDK + LibRaw (MT)" else "Linear Float Engine (KT)"
 
     fun tryProcessLinearBuffer(
         linearRgb: FloatArray,
@@ -49,9 +57,18 @@ object NativeBridge {
         }
     }
 
-    fun decodeRawToLinear(filePath: String, fullSensor: Boolean): FloatArray? {
+    /**
+     * Always decodes RAW at full native sensor resolution directly to linear float RGB.
+     * Returns null when the native LibRaw library is unavailable or cannot decode the file.
+     */
+    fun decodeRawFullSensor(filePath: String): RawLinearBuffer? {
         if (!isNativeLoaded) return null
-        return runCatching { nativeDecodeRaw(filePath, fullSensor) }.getOrNull()
+        val dims = IntArray(2)
+        val data = runCatching { nativeDecodeRawFullSensor(filePath, dims) }.getOrNull() ?: return null
+        val w = dims[0]
+        val h = dims[1]
+        if (w <= 0 || h <= 0 || data.size < w * h * 3) return null
+        return RawLinearBuffer(w, h, data)
     }
 
     fun supportedRawExtensions(): Set<String> =
@@ -75,5 +92,5 @@ object NativeBridge {
         filmSimStrength: Float,
     )
 
-    private external fun nativeDecodeRaw(filePath: String, fullSensor: Boolean): FloatArray?
+    private external fun nativeDecodeRawFullSensor(filePath: String, outDims: IntArray): FloatArray?
 }

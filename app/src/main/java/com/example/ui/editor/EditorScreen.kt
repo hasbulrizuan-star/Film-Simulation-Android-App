@@ -180,7 +180,13 @@ fun EditorScreen(
                     text = buildString {
                         if (active != null) {
                             append(active.rawFormat)
-                            append(" • ISO ${active.iso} • ${active.shutterSpeed}")
+                            if (active.isSmartPreviewActive && active.smartPreviewWidth > 0 && active.widthPx > 0) {
+                                append(" • Smart ${active.smartPreviewWidth}×${active.smartPreviewHeight} → Full ${active.widthPx}×${active.heightPx}")
+                            } else if (active.widthPx > 0) {
+                                append(" • Full ${active.widthPx}×${active.heightPx}")
+                            } else {
+                                append(" • ISO ${active.iso} • ${active.shutterSpeed}")
+                            }
                             if (state.renderTimeMs > 0) append(" • ${state.renderTimeMs}ms")
                         } else {
                             append("No photo loaded")
@@ -189,6 +195,7 @@ fun EditorScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = AmberPrimary,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             IconButton(

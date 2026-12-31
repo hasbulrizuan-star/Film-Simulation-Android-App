@@ -373,18 +373,23 @@ private fun FilmSimPocketApp(vm: FilmSimViewModel = viewModel()) {
 
     if (showExportModal) {
         val hasSel = state.selectedBatchIds.isNotEmpty()
-        val count = if (hasSel) state.selectedBatchIds.size else state.photos.size
-        val scope = if (hasSel) "$count selected" else "all $count"
-        val sampleName = if (hasSel) {
-            state.photos.firstOrNull { it.id in state.selectedBatchIds }?.displayName
+        val exportTargets = if (hasSel) {
+            state.photos.filter { it.id in state.selectedBatchIds }
         } else {
-            state.photos.firstOrNull()?.displayName
+            state.photos
         }
+        val count = exportTargets.size
+        val scope = if (hasSel) "$count selected" else "all $count"
+        val sampleName = exportTargets.firstOrNull()?.displayName
+        val hasRaw = exportTargets.any { it.isRaw }
+        val allRaw = exportTargets.isNotEmpty() && exportTargets.all { it.isRaw }
         BatchExportModal(
             initialConfig = exportConfig,
             photoCount = count,
             scopeLabel = scope,
             sampleFileName = sampleName,
+            hasRawPhotos = hasRaw,
+            allRawPhotos = allRaw,
             onDismiss = { showExportModal = false },
             onStartExport = { cfg ->
                 showExportModal = false

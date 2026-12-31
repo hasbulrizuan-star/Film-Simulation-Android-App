@@ -39,8 +39,6 @@ class SettingsDataStore(private val context: Context) {
             ?: ExportFormat.JPEG
         val resize = prefs[Keys.RESIZE_PRESET]?.let { runCatching { ResizePreset.valueOf(it) }.getOrNull() }
             ?: ResizePreset.FULL
-        val decodeMode = prefs[Keys.RAW_DECODE_MODE]?.let { runCatching { RawDecodeMode.valueOf(it) }.getOrNull() }
-            ?: RawDecodeMode.FULL_SENSOR
         val quality = prefs[Keys.EXPORT_QUALITY] ?: 92
         val threads = prefs[Keys.EXPORT_THREADS] ?: Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         ExportConfig(
@@ -48,7 +46,7 @@ class SettingsDataStore(private val context: Context) {
             quality = quality.coerceIn(50, 100),
             resizePreset = resize,
             threadCount = threads.coerceIn(1, 8),
-            rawDecodeMode = decodeMode,
+            rawDecodeMode = RawDecodeMode.FULL_SENSOR,
         )
     }
 
@@ -67,7 +65,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.EXPORT_FORMAT] = config.format.name
             prefs[Keys.EXPORT_QUALITY] = config.quality
             prefs[Keys.RESIZE_PRESET] = config.resizePreset.name
-            prefs[Keys.RAW_DECODE_MODE] = config.rawDecodeMode.name
+            prefs[Keys.RAW_DECODE_MODE] = RawDecodeMode.FULL_SENSOR.name
             prefs[Keys.EXPORT_THREADS] = config.threadCount
         }
     }

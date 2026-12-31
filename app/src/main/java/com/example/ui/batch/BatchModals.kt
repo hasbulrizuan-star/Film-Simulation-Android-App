@@ -157,10 +157,12 @@ fun BatchExportModal(
     photoCount: Int,
     scopeLabel: String = if (photoCount == 1) "1 photo" else "$photoCount photos",
     sampleFileName: String? = null,
+    hasRawPhotos: Boolean = false,
+    allRawPhotos: Boolean = false,
     onDismiss: () -> Unit,
     onStartExport: (ExportConfig) -> Unit,
 ) {
-    var config by remember { mutableStateOf(initialConfig) }
+    var config by remember { mutableStateOf(initialConfig.copy(rawDecodeMode = RawDecodeMode.FULL_SENSOR)) }
     val previewBase = sampleFileName?.substringBeforeLast('.')?.ifBlank { "IMG_0001" } ?: "IMG_0001"
 
     AlertDialog(
@@ -188,6 +190,29 @@ fun BatchExportModal(
                         .border(1.dp, ZincBorder, RoundedCornerShape(8.dp))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
+                // Locked Full-Resolution RAW guarantee (no embedded preview export option)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AmberContainer.copy(alpha = 0.45f))
+                        .border(1.dp, AmberPrimary.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("export_full_res_raw_notice"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "RAW Export: Full-Resolution Original Only",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmberPrimary,
+                    )
+                    Text(
+                        text = "Smart Previews are used strictly for fast linear catalog editing and are never exported.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
                 Text("Format", style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExportFormat.entries.forEach { fmt ->
@@ -209,24 +234,25 @@ fun BatchExportModal(
                     valueRange = 60f..100f,
                     colors = SliderDefaults.colors(thumbColor = AmberPrimary, activeTrackColor = AmberPrimary),
                 )
-                Text("Resize Max Edge", style = MaterialTheme.typography.titleSmall)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(ResizePreset.entries) { preset ->
-                        FilterChip(
-                            selected = config.resizePreset == preset,
-                            onClick = { config = config.copy(resizePreset = preset) },
-                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
-                        )
-                    }
-                }
-                Text("RAW Decode Mode", style = MaterialTheme.typography.titleSmall)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    RawDecodeMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = config.rawDecodeMode == mode,
-                            onClick = { config = config.copy(rawDecodeMode = mode) },
-                            label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
-                        )
+                if (allRawPhotos) {
+                    Text(
+                        text = "Resolution: Full Sensor Resolution (locked for RAW)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = AmberPrimary,
+                    )
+                } else {
+                    Text(
+                        text = if (hasRawPhotos) "Resize Max Edge (non-RAW only)" else "Resize Max Edge",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(ResizePreset.entries) { preset ->
+                            FilterChip(
+                                selected = config.resizePreset == preset,
+                                onClick = { config = config.copy(resizePreset = preset) },
+                                label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
                     }
                 }
                 Text("Native Threads: ${config.threadCount}", style = MaterialTheme.typography.titleSmall)
@@ -244,7 +270,7 @@ fun BatchExportModal(
         },
         confirmButton = {
             Button(
-                onClick = { onStartExport(config) },
+                onClick = { onStartExport(config.copy(rawDecodeMode = RawDecodeMode.FULL_SENSOR)) },
                 colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = ObsidianBlack),
                 modifier = Modifier.testTag("start_batch_export_button"),
             ) {

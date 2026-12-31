@@ -394,7 +394,6 @@ enum class ResizePreset(val label: String, val maxEdgePx: Int?) {
 
 enum class RawDecodeMode(val label: String) {
     FULL_SENSOR("Full Sensor Linear Float"),
-    EMBEDDED_PREVIEW("Fast Embedded Preview"),
 }
 
 data class ExportConfig(
@@ -439,8 +438,12 @@ data class PhotoItem(
     val shutterSpeed: String = "1/250s",
     val aperture: String = "f/2.0",
     val focalLength: String = "35mm",
-    val widthPx: Int = 6000,
-    val heightPx: Int = 4000,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val smartPreviewWidth: Int = 0,
+    val smartPreviewHeight: Int = 0,
+    val smartPreviewPath: String? = null,
+    val isSmartPreviewActive: Boolean = false,
     val statusBadge: String = "READY",
     val autoDiagnosis: String? = null,
     val autoWbDiagnosis: String? = null,

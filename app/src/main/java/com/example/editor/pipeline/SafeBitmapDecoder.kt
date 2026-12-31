@@ -4,22 +4,169 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import kotlin.math.max
 
 /**
- * Pure Android framework bitmap decoding, EXIF orientation normalization,
- * OpenableColumns display-name lookup, and Scoped Storage MediaStore helpers.
+ * Metadata read from the original full-resolution source without decoding pixels.
+ */
+data class SourceFileMetadata(
+    val sizeBytes: Long = 0L,
+    val lastModifiedMs: Long = 0L,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+)
+
+/**
+ * Pure Android framework bitmap decoding, full-resolution original RAW/photo loading,
+ * EXIF orientation normalization, OpenableColumns metadata lookup, and Scoped Storage MediaStore helpers.
  */
 object SafeBitmapDecoder {
+
+    /**
+     * Reads original source file size, last-modified timestamp, and native image dimensions.
+     */
+    fun readSourceMetadata(context: Context, uri: Uri): SourceFileMetadata {
+        val resolver = context.contentResolver
+        var sizeBytes = 0L
+        var lastModified = 0L
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    }
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) {
+                        lastModified = cursor.getLong(modIdx).coerceAtLeast(0L)
+                    }
+                }
+            }
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+        }
+        return SourceFileMetadata(
+            sizeBytes = sizeBytes,
+            lastModifiedMs = lastModified,
+            widthPx = bounds.outWidth.coerceAtLeast(0),
+            heightPx = bounds.outHeight.coerceAtLeast(0),
+        )
+    }
+
+    /**
+     * Decodes a RAW file at FULL native sensor resolution into linear floating-point RGB
+     * using native LibRaw when compiled into the APK.
+     * Returns null if LibRaw is unavailable or refuses to decode — never extracts embedded thumbnails.
+     */
+    fun decodeRawFullSensorViaNative(context: Context, uri: Uri, extHint: String = "dng"): RawLinearBuffer? {
+        if (!NativeBridge.isNativeLoaded) return null
+        val safeExt = extHint.lowercase().filter { it.isLetterOrDigit() }.ifBlank { "dng" }
+        val tmpDir = File(context.cacheDir, "raw_tmp").apply { mkdirs() }
+        val tmpFile = File(tmpDir, "export_${System.nanoTime()}.$safeExt")
+        return try {
+            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    copyStream(input, output)
+                }
+            } ?: return null
+            if (copied <= 0L) return null
+            NativeBridge.decodeRawFullSensor(tmpFile.absolutePath)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    /**
+     * Decodes the ORIGINAL source image at EXACT 1:1 FULL native resolution.
+     * Zero inSampleSize downsampling, zero setTargetSize resizing, zero embedded thumbnail fallback.
+     */
+    fun decodeUriFullResolution(context: Context, uri: Uri): Bitmap? {
+        val resolver = context.contentResolver
+        // API 28+ ImageDecoder decodes OS-supported RAW/DNG, HEIC, JPEG, PNG, WebP cleanly at 1:1 native size
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(resolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                    decoder.isUnpremultipliedRequired = false
+                }
+            }.getOrNull()
+            if (decoded != null && !decoded.isRecycled && decoded.width > 0 && decoded.height > 0) {
+                return ensureArgb8888(decoded)
+            }
+        }
+        // Fallback: BitmapFactory strictly at inSampleSize = 1, inScaled = false
+        val orientation = readExifOrientation(context, uri)
+        val raw = runCatching {
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = 1
+                inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+        }.getOrNull() ?: return null
+        val oriented = applyExifOrientation(raw, orientation)
+        return ensureArgb8888(oriented)
+    }
+
+    /**
+     * Converts a Bitmap directly into a scene-linear float RGB buffer (sRGB -> linear LUT).
+     */
+    fun bitmapToLinearFloat(bitmap: Bitmap): FloatArray {
+        val soft = ensureArgb8888(bitmap)
+        val w = soft.width
+        val h = soft.height
+        val n = w * h
+        val argb = IntArray(n)
+        soft.getPixels(argb, 0, w, 0, 0, w, h)
+        if (soft !== bitmap && !soft.isRecycled) soft.recycle()
+        val linear = FloatArray(n * 3)
+        for (i in 0 until n) {
+            val px = argb[i]
+            linear[i * 3] = LinearMath.SRGB_TO_LINEAR_LUT[(px shr 16) and 0xFF]
+            linear[i * 3 + 1] = LinearMath.SRGB_TO_LINEAR_LUT[(px shr 8) and 0xFF]
+            linear[i * 3 + 2] = LinearMath.SRGB_TO_LINEAR_LUT[px and 0xFF]
+        }
+        return linear
+    }
+
+    fun decodeResourceFullResolution(context: Context, resId: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = 1
+            inScaled = false
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeResource(context.resources, resId, opts) ?: return null
+        return ensureArgb8888(raw)
+    }
 
     fun decodeResourceSampled(
         context: Context,
